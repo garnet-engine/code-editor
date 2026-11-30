@@ -1,0 +1,10 @@
+name: garnet-code-editor
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Multi-file syntax-highlighted code editor and file navigator built on Garnet UI and tree-sitter
+dependencies:
+  garnet-ui:
+    path: ../ui
+  tree-sitter:
+    path: ../tree-sitter.cr
