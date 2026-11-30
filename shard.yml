@@ -5,6 +5,8 @@ license: MIT
 description: Multi-file syntax-highlighted code editor and file navigator built on Garnet UI and tree-sitter
 dependencies:
   garnet-ui:
-    path: ../ui
+    github: garnet-engine/ui
+    branch: main
   tree-sitter:
-    path: ../tree-sitter.cr
+    github: garnet-engine/tree-sitter.cr
+    branch: main
