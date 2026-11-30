@@ -10,3 +10,11 @@ dependencies:
   tree-sitter:
     github: garnet-engine/tree-sitter.cr
     branch: main
+
+development_dependencies:
+  garnet-text-harfbuzz:
+    github: garnet-engine/text-harfbuzz
+    branch: main
+  harfbuzz:
+    github: garnet-engine/harfbuzz.cr
+    branch: main

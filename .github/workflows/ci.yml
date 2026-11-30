@@ -11,8 +11,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     timeout-minutes: 20
+    env:
+      LIBRARY_PATH: /opt/homebrew/lib
+      PKG_CONFIG_PATH: /opt/homebrew/opt/openssl@3/lib/pkgconfig:/opt/homebrew/lib/pkgconfig
     steps:
       - uses: actions/checkout@v4
 
@@ -21,9 +24,7 @@ jobs:
           crystal: 1.19.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfribidi-dev libtree-sitter-dev libunibreak-dev
+        run: brew install fribidi harfbuzz libunibreak tree-sitter
 
       - name: Configure access to private garnet-engine shards
         env:
@@ -37,4 +38,4 @@ jobs:
         run: shards install
 
       - name: Run specs
-        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
+        run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec
