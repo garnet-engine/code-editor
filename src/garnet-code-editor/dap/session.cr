@@ -318,9 +318,10 @@ module Garnet::CodeEditor::DAP
 
     private def send_breakpoints(path : String) : Nil
       lines = @breakpoints.lines(path)
+      columns = Session.statement_columns(path, lines)
       args = {
         source:      {path: path, name: File.basename(path)},
-        breakpoints: lines.map { |line| {line: line} },
+        breakpoints: lines.map_with_index { |line, index| columns[index].try { |column| {line: line, column: column} } || {line: line} },
         lines:       lines,
       }
       @endpoint.request("setBreakpoints", args) do |res|
@@ -328,6 +329,24 @@ module Garnet::CodeEditor::DAP
         @verified[path] = list.each_with_index.map { |(item, index)| Breakpoint.from_json(item, lines[index]? || 0) }.to_a
         bump
       end
+    end
+
+    # The column of the first non-blank character of each of *lines* in the
+    # file at *path* (one-based), or `nil` for a blank, missing or unreadable
+    # line.
+    #
+    # A breakpoint goes to the line's first address otherwise. In Crystal debug
+    # builds that address is often a branch that never runs, such as the
+    # overflow raise of `x += 1`. With the statement's column, lldb picks the
+    # code that does run.
+    def self.statement_columns(path : String, lines : Array(Int32)) : Array(Int32?)
+      text = File.read_lines(path)
+      lines.map do |line|
+        source = text[line - 1]? if line > 0
+        source.try { |value| value.index(/\S/).try(&.+(1)) }
+      end
+    rescue IO::Error | File::Error
+      Array(Int32?).new(lines.size, nil)
     end
 
     private def handle_stopped(body : JSON::Any) : Nil
