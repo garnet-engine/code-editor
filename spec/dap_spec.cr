@@ -187,4 +187,13 @@ describe Garnet::CodeEditor::DAP do
     driver.try &.close
     FileUtils.rm_rf(dir) if dir
   end
+
+  it "sends each breakpoint's statement column so lldb skips cold branches of the line" do
+    path = File.tempname("garnet-columns", ".cr")
+    File.write(path, "class Spin\n  def update\n    @angle += 1\n\n  end\nend\n")
+    Garnet::CodeEditor::DAP::Session.statement_columns(path, [3, 4, 1, 99]).should eq([5, nil, 1, nil])
+    Garnet::CodeEditor::DAP::Session.statement_columns("/nonexistent/file.cr", [1]).should eq([nil] of Int32?)
+  ensure
+    path.try { |file| File.delete?(file) }
+  end
 end
