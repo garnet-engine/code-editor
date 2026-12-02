@@ -1,4 +1,13 @@
 module Garnet::CodeEditor
+  # A diagnostic in buffer byte offsets, ready to draw. `CodePane` converts
+  # language-server diagnostics into these for the active buffer.
+  record EditorDiagnostic, start_byte : Int32, end_byte : Int32, line : Int32,
+    severity : LSP::Severity, message : String, source : String? = nil
+
+  # A completion request the view wants a language server to answer: the
+  # buffer, where the typed prefix starts and the cursor at the time.
+  record CompletionRequest, buffer : CodeBuffer, prefix_start : Int32, cursor : Int32
+
   # Virtualized, Tree-Sitter syntax-highlighted code editor view built on Garnet UI.
   # Implements `Garnet::UI::TextInputHandler` for native keyboard, clipboard, tab,
   # escape, and shortcut routing, plus `Garnet::UI::WheelHandler` for 2D scrolling.
@@ -25,6 +34,38 @@ module Garnet::CodeEditor
     property on_save : Proc(CodeBuffer, Nil)?
     property on_buffer_change : Proc(CodeBuffer, Nil)?
 
+    # How long the pointer rests before a hover request.
+    HOVER_DELAY = 350.milliseconds
+    # Longest hover line shown before truncation.
+    HOVER_COLUMNS = 110
+
+    # Diagnostics for the current buffer, sorted by position.
+    getter diagnostics = [] of EditorDiagnostic
+    # Breakpoints toggled by clicking the gutter (shared with a debugger).
+    property breakpoints : BreakpointStore? = nil
+    # Zero-based line where the debugger is stopped in this buffer.
+    property execution_line : Int32? = nil
+    # Set by the host while the go-to-definition modifier (Cmd on macOS,
+    # Ctrl elsewhere) is held, so a click jumps to the definition. Pointer
+    # events carry no modifiers, so the host mirrors its key state here.
+    property? definition_modifier : Bool = false
+    # Whether a language server can answer completion requests for the
+    # current buffer, so typing queues `#take_completion_request`.
+    property? remote_completion : Bool = false
+    # The hover text from a language server, shown with any diagnostics.
+    getter hover_text : String? = nil
+
+    @hover_point : Tuple(Float32, Float32)? = nil
+    @hover_since : Time::Instant? = nil
+    @hover_requested = false
+    @hover_byte : Int32? = nil
+    @hover_rect : PopupRect? = nil
+    @pending_definition : Int32? = nil
+    @pending_completion : CompletionRequest? = nil
+    @remote_items = [] of CompletionItem
+    @remote_key : Tuple(UInt64, Int32)? = nil
+    @local_items = [] of CompletionItem
+
     @font : Garnet::Text::FontFamily
     @ui_font : Garnet::Text::FontFamily
     @font_size : Float32
@@ -32,6 +73,7 @@ module Garnet::CodeEditor
     @ascent : Float32
     @char_width : Float32
     @gutter_width : Float32 = 52_f32
+    @marker_width : Float32 = 16_f32
     @text_pad_x : Float32 = 12_f32
     @text_pad_y : Float32 = 8_f32
 
@@ -97,6 +139,12 @@ module Garnet::CodeEditor
       @line_cache.clear
       @scroll_y = 0_f32
       @scroll_x = 0_f32
+      @diagnostics = [] of EditorDiagnostic
+      @execution_line = nil
+      @pending_definition = nil
+      @remote_items = [] of CompletionItem
+      @remote_key = nil
+      clear_hover
       dismiss_completion
       ensure_cursor_visible
       rebuild_status
@@ -299,10 +347,132 @@ module Garnet::CodeEditor
       end
       prefix_start, items = @autocomplete.complete(buf, explicit: explicit)
       @completion_prefix_start = prefix_start
+      @local_items = items
       @completion_items = items
       @completion_index = 0
-      @popup_rect = nil if items.empty?
+      queue_remote_completion(buf, prefix_start, explicit, items) if remote_completion?
+      @popup_rect = nil if @completion_items.empty?
       rebuild_status
+    end
+
+    # Replaces the diagnostics drawn for the current buffer.
+    def diagnostics=(list : Array(EditorDiagnostic)) : Nil
+      @diagnostics = list.sort_by { |diag| {diag.start_byte, diag.severity.value} }
+      rebuild_status
+    end
+
+    # Diagnostics on zero-based line *row*.
+    def diagnostics_on_line(row : Int32) : Array(EditorDiagnostic)
+      @diagnostics.select { |diag| diag.line == row }
+    end
+
+    # Diagnostics whose range covers byte *offset* (or, for empty ranges,
+    # that start on the same line at or before it).
+    def diagnostics_at(offset : Int32) : Array(EditorDiagnostic)
+      @diagnostics.select do |diag|
+        if diag.end_byte > diag.start_byte
+          diag.start_byte <= offset && offset < diag.end_byte
+        else
+          buf = @buffer
+          buf && buf.point_for_byte(offset).row == diag.line && diag.start_byte <= offset
+        end
+      end
+    end
+
+    # The view-local point of the top-left corner of byte *offset*'s glyph,
+    # for anchoring host popups (and synthesizing pointer input in specs).
+    def point_for_byte(offset : Int32) : Tuple(Float32, Float32)?
+      buf = @buffer
+      return unless buf
+      row = buf.point_for_byte(offset.clamp(0, buf.text.bytesize)).row
+      x = @gutter_width + @text_pad_x - @scroll_x + x_for_byte(buf, row, offset)
+      {x, @text_pad_y + row * @line_height - @scroll_y}
+    end
+
+    # Requests a jump to the definition of the symbol at the cursor (bind
+    # this to F12). The language integration picks it up through
+    # `#take_definition_request`. Returns `false` without a buffer.
+    def go_to_definition(offset : Int32? = nil) : Bool
+      buf = @buffer
+      return false unless buf
+      @pending_definition = offset || buf.cursor
+      true
+    end
+
+    # Takes the pending go-to-definition offset, if any.
+    def take_definition_request : Int32?
+      offset = @pending_definition
+      @pending_definition = nil
+      offset
+    end
+
+    # Takes the byte offset the pointer has rested over long enough for a
+    # hover request, at most once per resting position.
+    def take_hover_request(now : Time::Instant = Time.instant) : Int32?
+      return if @hover_requested
+      offset = resting_hover_byte(now)
+      return unless offset
+      @hover_requested = true
+      offset
+    end
+
+    # Shows *text* from a language server for the hover at *offset*;
+    # ignored when the pointer has moved on.
+    def show_hover(offset : Int32, text : String?) : Nil
+      return unless @hover_byte == offset
+      @hover_text = text.try(&.strip).presence
+    end
+
+    # Rests the pointer over view-local point *x*, *y*, as a pointer move
+    # does, without waiting for real input (used by hosts and specs).
+    def hover_at(x : Float32, y : Float32, now : Time::Instant = Time.instant) : Nil
+      point = {x, y}
+      return if @hover_point == point
+      clear_hover
+      @hover_point = point
+      @hover_since = now
+    end
+
+    # Hides the hover popup.
+    def clear_hover : Nil
+      @hover_point = nil
+      @hover_since = nil
+      @hover_requested = false
+      @hover_byte = nil
+      @hover_text = nil
+      @hover_rect = nil
+    end
+
+    # The lines the hover popup shows: diagnostics under the pointer, then
+    # the language server's hover text. Empty when nothing is shown.
+    def hover_lines(now : Time::Instant = Time.instant) : Array(String)
+      offset = resting_hover_byte(now)
+      return [] of String unless offset
+      lines = diagnostics_at(offset).map { |diag| diagnostic_label(diag) }
+      if text = @hover_text
+        lines << "" unless lines.empty?
+        lines.concat(text.lines.first(16))
+      end
+      lines.map { |line| line.size > HOVER_COLUMNS ? "#{line[0, HOVER_COLUMNS - 1]}…" : line }
+    end
+
+    # Takes the pending completion request for a language server, if any.
+    def take_completion_request : CompletionRequest?
+      request = @pending_completion
+      @pending_completion = nil
+      request
+    end
+
+    # Merges a language server's *items* for *request* into the popup,
+    # opening it when local completion found nothing. Ignored when the
+    # cursor left the completed word.
+    def merge_completion(request : CompletionRequest, items : Array(CompletionItem)) : Nil
+      buf = @buffer
+      return unless buf && buf.same?(request.buffer)
+      return unless buf.cursor >= request.prefix_start && buf.point_for_byte(buf.cursor).row == buf.point_for_byte(request.prefix_start).row
+      @remote_items = items
+      @remote_key = {buf.object_id, request.prefix_start}
+      refresh_merged_completion(buf, request.prefix_start)
     end
 
     def sync_status : Nil
@@ -310,7 +480,9 @@ module Garnet::CodeEditor
     end
 
     def dismiss_completion : Nil
-      @completion_items.clear
+      @completion_items = [] of CompletionItem
+      @local_items = [] of CompletionItem
+      @pending_completion = nil
       @completion_index = 0
       @popup_rect = nil
     end
@@ -352,6 +524,69 @@ module Garnet::CodeEditor
       @scroll_x = {@scroll_x, 0_f32}.max
     end
 
+    private def queue_remote_completion(buf : CodeBuffer, prefix_start : Int32, explicit : Bool,
+                                        items : Array(CompletionItem)) : Nil
+      member = prefix_start > 0 && {'.', ':'}.includes?(buf.text.byte_at(prefix_start - 1).chr)
+      return if !explicit && !member && items.empty?
+      if @remote_key == {buf.object_id, prefix_start}
+        # Same word: re-rank the server's earlier answer as the prefix grows.
+        refresh_merged_completion(buf, prefix_start)
+      else
+        @remote_items = [] of CompletionItem
+        @remote_key = nil
+        @pending_completion = CompletionRequest.new(buf, prefix_start, buf.cursor)
+      end
+    end
+
+    private def refresh_merged_completion(buf : CodeBuffer, prefix_start : Int32) : Nil
+      return if @remote_items.empty?
+      @completion_prefix_start = prefix_start
+      prefix = buf.cursor > prefix_start ? buf.text.byte_slice(prefix_start, buf.cursor - prefix_start) : ""
+      @completion_items = @autocomplete.merge(@local_items, @remote_items, prefix)
+      @completion_index = 0 if @completion_index >= @completion_items.size
+      @popup_rect = nil if @completion_items.empty?
+    end
+
+    private def resting_hover_byte(now : Time::Instant) : Int32?
+      buf = @buffer
+      point = @hover_point
+      since = @hover_since
+      return unless buf && point && since && now - since >= HOVER_DELAY
+      if cached = @hover_byte
+        return cached
+      end
+      offset = text_byte_at(buf, point[0], point[1])
+      @hover_byte = offset
+      offset
+    end
+
+    # The byte under a point when it is over a word or a diagnostic, else nil.
+    private def text_byte_at(buf : CodeBuffer, lx : Float32, ly : Float32) : Int32?
+      return if lx < @gutter_width
+      row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
+      return unless 0 <= row < buf.line_count
+      offset = byte_at_point(buf, lx, ly)
+      rel_x = lx - @gutter_width - @text_pad_x + @scroll_x
+      return if rel_x > x_for_byte(buf, row, buf.line_end(row)) + @char_width
+      word_start, word_end = buf.word_bounds_at(offset)
+      return offset if word_end > word_start || !diagnostics_at(offset).empty?
+      nil
+    end
+
+    private def diagnostic_label(diag : EditorDiagnostic) : String
+      prefix = diag.source.try { |src| "[#{src}] " } || ""
+      "#{diag.severity}: #{prefix}#{diag.message.lines.first? || ""}"
+    end
+
+    private def gutter_click(buf : CodeBuffer, ly : Float32) : Nil
+      store = @breakpoints
+      path = buf.path
+      return unless store && path
+      row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
+      return unless 0 <= row < buf.line_count
+      store.toggle(path, row + 1)
+    end
+
     private def notify_change(buf : CodeBuffer) : Nil
       rebuild_status
       @on_buffer_change.try &.call(buf)
@@ -368,6 +603,19 @@ module Garnet::CodeEditor
             next
           end
           dismiss_completion
+          clear_hover
+          if (buf = @buffer) && lx < @gutter_width
+            gutter_click(buf, ly)
+            event.prevent_default
+            next
+          end
+          if (buf = @buffer) && definition_modifier?
+            byte = byte_at_point(buf, lx, ly)
+            buf.set_cursor(byte)
+            go_to_definition(byte)
+            rebuild_status
+            next
+          end
           if buf = @buffer
             now = Time.instant
             if (lt = @last_click_time) && (lp = @last_click_pos) &&
@@ -404,7 +652,13 @@ module Garnet::CodeEditor
           buf.set_cursor(byte, extend_selection: true)
           ensure_cursor_visible
           rebuild_status
+        elsif pos = event.local_position
+          hover_at(pos[0], pos[1])
         end
+      end
+
+      state.on(:hover_leave) do |_event|
+        clear_hover
       end
 
       state.on(:pointer_up) do |_event|
@@ -414,6 +668,7 @@ module Garnet::CodeEditor
       state.on(:blur) do |_event|
         @dragging = false
         dismiss_completion
+        clear_hover
       end
     end
 
@@ -430,6 +685,7 @@ module Garnet::CodeEditor
 
     private def handle_wheel(dx : Float32, dy : Float32) : Tuple(Float32, Float32)
       return {0_f32, 0_f32} unless @buffer
+      clear_hover
       old_y = @scroll_y
       old_x = @scroll_x
       @scroll_y += dy
@@ -507,7 +763,7 @@ module Garnet::CodeEditor
       end
 
       digits = {buf.line_count.to_s.size, 3}.max
-      @gutter_width = (digits * @char_width + 24_f32).ceil
+      @gutter_width = (digits * @char_width + 24_f32 + @marker_width).ceil
       clamp_scroll
 
       first_line = {((@scroll_y - @text_pad_y) / @line_height).floor.to_i, 0}.max
@@ -523,6 +779,12 @@ module Garnet::CodeEditor
       if cursor_row >= first_line && cursor_row <= last_line
         ay = @text_pad_y + cursor_row * @line_height - @scroll_y
         fill_rect(canvas, @gutter_width, ay, {w - @gutter_width, 0_f32}.max, @line_height, @theme.active_line)
+      end
+
+      # 1b. Debugger execution line
+      if (exec = @execution_line) && exec >= first_line && exec <= last_line
+        ey = @text_pad_y + exec * @line_height - @scroll_y
+        fill_rect(canvas, @gutter_width, ey, {w - @gutter_width, 0_f32}.max, @line_height, @theme.execution_line)
       end
 
       # 2. Query Tree-Sitter highlights ONLY for the visible line range!
@@ -585,6 +847,9 @@ module Garnet::CodeEditor
         end
       end
 
+      # 3b. Diagnostic underlines
+      paint_diagnostic_underlines(canvas, buf, first_line, last_line, text_origin_x)
+
       # 4. Caret bar
       caret_x = text_origin_x + x_for_byte(buf, cursor_row, buf.cursor)
       caret_y = @text_pad_y + cursor_row * @line_height - @scroll_y
@@ -614,6 +879,9 @@ module Garnet::CodeEditor
         end
       end
 
+      # 5b. Breakpoint, diagnostic and execution markers in the gutter lane
+      paint_gutter_markers(canvas, buf, first_line, last_line)
+
       # 6. Scrollbar thumb (vertical)
       total_h = @text_pad_y * 2 + buf.line_count * @line_height + @line_height * 3
       if total_h > h && h > 24_f32
@@ -629,6 +897,118 @@ module Garnet::CodeEditor
       else
         @popup_rect = nil
       end
+
+      # 8. Hover popup (diagnostics and language-server hover text)
+      paint_hover_popup(canvas, buf, text_origin_x, w, h)
+    end
+
+    private def paint_diagnostic_underlines(canvas : G::Recorder, buf : CodeBuffer, first_line : Int32,
+                                            last_line : Int32, text_origin_x : Float32) : Nil
+      @diagnostics.each do |diag|
+        next if diag.line > last_line
+        last_row = buf.point_for_byte({diag.end_byte, diag.start_byte}.max).row
+        next if last_row < first_line
+        (diag.line..last_row).each do |row|
+          next unless first_line <= row <= last_line
+          paint_underline_row(canvas, buf, diag, row, text_origin_x)
+        end
+      end
+    end
+
+    private def paint_underline_row(canvas : G::Recorder, buf : CodeBuffer, diag : EditorDiagnostic,
+                                    row : Int32, text_origin_x : Float32) : Nil
+      sb = buf.line_start(row)
+      eb = buf.line_end(row)
+      from = diag.start_byte.clamp(sb, eb)
+      to = diag.end_byte.clamp(sb, eb)
+      x1 = text_origin_x + x_for_byte(buf, row, from)
+      x2 = to > from ? text_origin_x + x_for_byte(buf, row, to) : x1 + @char_width
+      x1 = {x1, @gutter_width}.max
+      return if x2 <= x1
+      y = @text_pad_y + (row + 1) * @line_height - @scroll_y - 3_f32
+      color = @theme.diagnostic_color(diag.severity)
+      # A two-step zigzag reads as the familiar squiggle at small sizes.
+      step = 3_f32
+      x = x1
+      up = false
+      while x < x2
+        seg = {step, x2 - x}.min
+        fill_rect(canvas, x, up ? y : y + 1_f32, seg, 1.5_f32, color)
+        x += step
+        up = !up
+      end
+    end
+
+    private def paint_gutter_markers(canvas : G::Recorder, buf : CodeBuffer, first_line : Int32, last_line : Int32) : Nil
+      worst = {} of Int32 => LSP::Severity
+      @diagnostics.each do |diag|
+        next unless first_line <= diag.line <= last_line
+        current = worst[diag.line]?
+        worst[diag.line] = diag.severity if current.nil? || diag.severity.value < current.value
+      end
+      bp_lines = buf.path.try { |path| @breakpoints.try(&.lines(path)) } || [] of Int32
+      radius = {@line_height * 0.26_f32, 5_f32}.min
+      cx = @marker_width * 0.5_f32 + 1_f32
+      (first_line..last_line).each do |row|
+        cy = @text_pad_y + row * @line_height - @scroll_y + @line_height * 0.5_f32
+        if bp_lines.includes?(row + 1)
+          canvas.fill(Garnet::Vector::Path.circle(cx, cy, radius), @theme.breakpoint)
+        elsif severity = worst[row]?
+          fill_rect(canvas, cx - 1.5_f32, cy - radius, 3_f32, radius * 2_f32, @theme.diagnostic_color(severity))
+        end
+        if row == @execution_line
+          arrow = Garnet::Vector::Path.build do |path|
+            path.move_to(cx - radius, cy - radius)
+            path.line_to(cx + radius + 1_f32, cy)
+            path.line_to(cx - radius, cy + radius)
+            path.close
+          end
+          canvas.fill(arrow, @theme.execution_marker)
+        end
+      end
+    end
+
+    private def paint_hover_popup(canvas : G::Recorder, buf : CodeBuffer, text_origin_x : Float32,
+                                  w : Float32, h : Float32) : Nil
+      lines = hover_lines
+      offset = @hover_byte
+      if lines.empty? || offset.nil?
+        @hover_rect = nil
+        return
+      end
+      size = 12_f32
+      row_h = 18_f32
+      widths = lines.map { |line| line.empty? ? 0_f32 : measure_ui(line, size) }
+      popup_w = ({widths.max? || 0_f32, 120_f32}.max + 20_f32).clamp(120_f32, {w - @gutter_width - 8_f32, 120_f32}.max)
+      popup_h = lines.size * row_h + 12_f32
+      row = buf.point_for_byte(offset).row
+      anchor_x = text_origin_x + x_for_byte(buf, row, offset)
+      line_top = @text_pad_y + row * @line_height - @scroll_y
+      px = anchor_x.clamp(@gutter_width + 4_f32, {w - popup_w - 6_f32, @gutter_width + 4_f32}.max)
+      py = line_top - popup_h - 4_f32
+      py = line_top + @line_height + 4_f32 if py < 4_f32
+      @hover_rect = PopupRect.new(px, py, popup_w, popup_h, row_h)
+      fill_rect(canvas, px - 1_f32, py - 1_f32, popup_w + 2_f32, popup_h + 2_f32, @theme.popup_border)
+      fill_rect(canvas, px, py, popup_w, popup_h, @theme.popup_background)
+      lines.each_with_index do |line, index|
+        next if line.empty?
+        run = shape_draw(line, size, line_severity_color(line), @ui_font)
+        canvas.save do
+          canvas.translate(px + 10_f32, py + 6_f32 + index * row_h + 13_f32)
+          canvas.draw(run)
+        end
+      end
+    end
+
+    private def line_severity_color(line : String) : Garnet::Color
+      LSP::Severity.each do |severity|
+        return @theme.diagnostic_color(severity) if line.starts_with?("#{severity}: ")
+      end
+      @theme.foreground
+    end
+
+    private def measure_ui(text : String, size : Float32) : Float32
+      @ui_font.font_for(text).shape(text, size).advance_x.to_f32
     end
 
     private def paint_completion_popup(canvas : G::Recorder, caret_x : Float32, caret_y : Float32, w : Float32, h : Float32) : Nil
@@ -787,11 +1167,28 @@ module Garnet::CodeEditor
       end
     end
 
+    # Problem counts plus the first diagnostic on the cursor's line.
+    private def diagnostic_status(row : Int32) : String
+      return "" if @diagnostics.empty?
+      errors = @diagnostics.count(&.severity.error?)
+      warnings = @diagnostics.count(&.severity.warning?)
+      text = "   |   #{errors} errors, #{warnings} warnings"
+      if diag = @diagnostics.find { |item| item.line == row }
+        text += "   |   #{diagnostic_label(diag)}"
+      end
+      text
+    end
+
+    # The status bar text (for hosts and specs).
+    def status_text : String
+      @status_text
+    end
+
     private def rebuild_status : Nil
       text = if buf = @buffer
                row, col = buf.cursor_line_col
                mod = buf.dirty? ? "  •  Modified" : ""
-               "#{buf.language_name}   |   Ln #{row + 1}, Col #{col + 1}   |   #{buf.line_count} lines   |   UTF-8   |   2 spaces#{mod}"
+               "#{buf.language_name}   |   Ln #{row + 1}, Col #{col + 1}   |   #{buf.line_count} lines   |   UTF-8   |   2 spaces#{mod}#{diagnostic_status(row)}"
              else
                "No file open"
              end

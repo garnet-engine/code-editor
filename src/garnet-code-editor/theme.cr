@@ -19,6 +19,13 @@ module Garnet::CodeEditor
     getter popup_detail : Garnet::Color
     getter status_background : Garnet::Color
     getter scopes : Hash(String, Garnet::Color)
+    getter diagnostic_error : Garnet::Color
+    getter diagnostic_warning : Garnet::Color
+    getter diagnostic_info : Garnet::Color
+    getter diagnostic_hint : Garnet::Color
+    getter breakpoint : Garnet::Color
+    getter execution_line : Garnet::Color
+    getter execution_marker : Garnet::Color
 
     def self.hex(rgb : UInt32, alpha : Float32 = 1_f32) : Garnet::Color
       r = ((rgb >> 16) & 0xFF) / 255.0
@@ -45,7 +52,14 @@ module Garnet::CodeEditor
       @popup_selected = SyntaxTheme.hex(0x2B3B56_u32),
       @popup_detail = SyntaxTheme.hex(0x7B869C_u32),
       @status_background = SyntaxTheme.hex(0x13161C_u32),
-      @scopes = SyntaxTheme.zed_one_dark_scopes
+      @scopes = SyntaxTheme.zed_one_dark_scopes,
+      @diagnostic_error = SyntaxTheme.hex(0xE5534B_u32),
+      @diagnostic_warning = SyntaxTheme.hex(0xD9A443_u32),
+      @diagnostic_info = SyntaxTheme.hex(0x61AFEF_u32),
+      @diagnostic_hint = SyntaxTheme.hex(0x7B869C_u32),
+      @breakpoint = SyntaxTheme.hex(0xE5484D_u32),
+      @execution_line = SyntaxTheme.hex(0x8A6D1F_u32, 0.38_f32),
+      @execution_marker = SyntaxTheme.hex(0xF2C94C_u32),
     )
     end
 
@@ -111,6 +125,16 @@ module Garnet::CodeEditor
         end
       end
       @foreground
+    end
+
+    # The underline and marker color for a diagnostic *severity*.
+    def diagnostic_color(severity : LSP::Severity) : Garnet::Color
+      case severity
+      in .error?       then @diagnostic_error
+      in .warning?     then @diagnostic_warning
+      in .information? then @diagnostic_info
+      in .hint?        then @diagnostic_hint
+      end
     end
 
     def badge_color(kind : String) : Garnet::Color

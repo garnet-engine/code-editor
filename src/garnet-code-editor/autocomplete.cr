@@ -150,6 +150,18 @@ module Garnet::CodeEditor
       {prefix_start, scored}
     end
 
+    # Merges *remote* items (from a language server) with *local* ones,
+    # dropping duplicate labels (the remote item wins), and ranks them
+    # against *prefix* as `#complete` does.
+    def merge(local : Array(CompletionItem), remote : Array(CompletionItem), prefix : String,
+              limit : Int32 = 12) : Array(CompletionItem)
+      seen = Set(String).new
+      combined = [] of CompletionItem
+      remote.each { |item| combined << item if seen.add?(item.label) }
+      local.each { |item| combined << item if seen.add?(item.label) }
+      score_and_filter(combined, prefix, limit)
+    end
+
     private def inside_comment_or_string?(buffer : CodeBuffer, cursor : Int32) : Bool
       tree = buffer.tree
       return false unless tree && cursor > 0
