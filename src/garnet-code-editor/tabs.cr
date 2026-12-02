@@ -17,6 +17,8 @@ module Garnet::CodeEditor
     getter image_preview : ImagePreviewView
     getter tabs = [] of TabItem
     getter active_index : Int32? = nil
+    # Breakpoints toggled in the gutter, per file; a debug session sends them.
+    getter breakpoints = BreakpointStore.new
 
     property image_loader : Proc(String, Garnet::Graphics::Texture?)? = nil
     property on_active_change : Proc(String?, Nil)?
@@ -87,7 +89,9 @@ module Garnet::CodeEditor
       @image_preview = ImagePreviewView.new(@ui_font, theme: @theme)
       @image_preview.entity << @image_preview.entity[U::Style].with_display(false)
 
+      @editor.breakpoints = @breakpoints
       @editor.on_save = ->(buf : CodeBuffer) do
+        record_save(buf)
         rebuild_tabs
         @on_save.try &.call(buf)
         nil
@@ -274,6 +278,7 @@ module Garnet::CodeEditor
       buf = active_buffer
       return false unless buf
       if buf.save
+        record_save(buf)
         rebuild_tabs
         @on_save.try &.call(buf)
         true
@@ -287,6 +292,7 @@ module Garnet::CodeEditor
       @tabs.each do |tab|
         if tab.is_a?(CodeBuffer) && tab.dirty? && tab.save
           saved += 1
+          record_save(tab)
           @on_save.try &.call(tab)
         end
       end
@@ -426,6 +432,7 @@ module Garnet::CodeEditor
         if idx
           if (tab = @tabs[idx]?) && tab.is_a?(CodeBuffer)
             if tab.save
+              record_save(tab)
               @on_save.try &.call(tab)
             end
           end

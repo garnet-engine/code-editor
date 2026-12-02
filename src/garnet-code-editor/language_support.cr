@@ -1,0 +1,242 @@
+module Garnet::CodeEditor
+  # Binds an `LSP::Client` to the files of a `CodePane` whose extensions it
+  # serves, remembering which document revisions were sent.
+  class LanguageBinding
+    getter client : LSP::Client
+    getter extensions : Array(String)
+    getter language_id : String
+    # Per URI: the buffer revision last sent and when.
+    getter synced = {} of String => Tuple(UInt64, Time::Instant)
+
+    def initialize(@client : LSP::Client, extensions : Enumerable(String), @language_id : String)
+      @extensions = extensions.map(&.downcase).to_a
+    end
+
+    # Whether this binding serves *path*.
+    def handles?(path : String) : Bool
+      @extensions.includes?(File.extname(path).downcase)
+    end
+  end
+
+  # Language-server and debugger integration for `CodePane`.
+  #
+  # A host attaches clients per file kind, assigns a debug session, and calls
+  # `#poll` once per frame; the pane keeps documents in sync, draws
+  # diagnostics, answers hover, go-to-definition and completion through the
+  # editor, and follows the debugger's current line.
+  class CodePane
+    # How long typing pauses before a `didChange` goes out.
+    CHANGE_DELAY = 150.milliseconds
+
+    getter language_bindings = [] of LanguageBinding
+    getter debug_session : DAP::Session? = nil
+
+    @pending_saves = Set(String).new
+    @diagnostics_key : Tuple(UInt64, UInt64, UInt64)? = nil
+    @debug_key : Tuple(Int32, Int32)? = nil
+
+    # Serves files with *extensions* through *client* (for example
+    # crystalline for `.cr`). Open buffers are sent on the next `#poll`.
+    def attach_language_client(client : LSP::Client, extensions : Enumerable(String) = [".cr"],
+                               language_id : String = "crystal") : LanguageBinding
+      binding = LanguageBinding.new(client, extensions, language_id)
+      @language_bindings << binding
+      @diagnostics_key = nil
+      binding
+    end
+
+    # Stops serving files through *client*, closing its documents. The client
+    # itself keeps running; call `LSP::Client#shutdown` to stop it.
+    def detach_language_client(client : LSP::Client) : Nil
+      @language_bindings.reject! do |binding|
+        next false unless binding.client.same?(client)
+        binding.synced.each_key { |uri| client.did_close(uri) }
+        true
+      end
+      @diagnostics_key = nil
+      @editor.diagnostics = [] of EditorDiagnostic
+      @editor.remote_completion = false
+    end
+
+    # The binding serving *path*, if any.
+    def language_binding_for(path : String) : LanguageBinding?
+      @language_bindings.find(&.handles?(path))
+    end
+
+    # The client serving *path*, if any.
+    def language_client_for(path : String) : LSP::Client?
+      language_binding_for(path).try(&.client)
+    end
+
+    # Diagnostics the server published for *path*.
+    def diagnostics_for(path : String) : Array(LSP::Diagnostic)
+      language_client_for(path).try(&.diagnostics(LSP.uri_for(path))) || [] of LSP::Diagnostic
+    end
+
+    # Follows *session*: `#poll` polls it, opens the file where it stops and
+    # highlights the execution line. The session sends `#breakpoints`.
+    def debug_session=(session : DAP::Session?) : DAP::Session?
+      @debug_session = session
+      @debug_key = nil
+      @editor.execution_line = nil
+      session
+    end
+
+    # Starts the debug adapter (default `lldb-dap`), attaches to process
+    # *pid* with this pane's breakpoints and follows the session.
+    def attach_debugger(pid : Int64, adapter : String? = nil, args : Enumerable(String) = [] of String) : DAP::Session
+      @debug_session.try(&.disconnect) unless @debug_session.try(&.ended?)
+      session = DAP::Session.spawn(adapter, args, breakpoints: @breakpoints)
+      session.attach(pid)
+      self.debug_session = session
+    end
+
+    # Detaches the debugger, leaving the debuggee running.
+    def detach_debugger : Nil
+      @debug_session.try(&.disconnect)
+      self.debug_session = nil
+    end
+
+    # Runs language and debugger work. Call once per frame.
+    def poll(now : Time::Instant = Time.instant) : Nil
+      @language_bindings.each do |binding|
+        binding.client.poll
+        sync_documents(binding, now)
+      end
+      @pending_saves.clear
+      apply_diagnostics
+      service_editor_requests
+      poll_debugger
+    end
+
+    # Queues `didSave` for *buffer* on the next `#poll`.
+    protected def record_save(buffer : CodeBuffer) : Nil
+      buffer.path.try { |path| @pending_saves << File.expand_path(path) }
+    end
+
+    private def sync_documents(binding : LanguageBinding, now : Time::Instant) : Nil
+      client = binding.client
+      return if client.exited?
+      open = {} of String => CodeBuffer
+      buffers.each do |buf|
+        path = buf.path
+        open[LSP.uri_for(path)] = buf if path && binding.handles?(path)
+      end
+      open.each { |uri, buf| sync_document(binding, uri, buf, now) }
+      (binding.synced.keys - open.keys).each do |uri|
+        client.did_close(uri)
+        binding.synced.delete(uri)
+      end
+    end
+
+    private def sync_document(binding : LanguageBinding, uri : String, buf : CodeBuffer, now : Time::Instant) : Nil
+      client = binding.client
+      saved = buf.path.try { |path| @pending_saves.includes?(File.expand_path(path)) } || false
+      if sent = binding.synced[uri]?
+        revision, at = sent
+        if revision != buf.revision && (saved || now - at >= CHANGE_DELAY)
+          client.did_change(uri, buf.text)
+          binding.synced[uri] = {buf.revision, now}
+        end
+      else
+        client.did_open(uri, binding.language_id, buf.text)
+        binding.synced[uri] = {buf.revision, now}
+      end
+      client.did_save(uri, buf.text) if saved
+    end
+
+    private def apply_diagnostics : Nil
+      buf = active_buffer
+      binding = buf.try(&.path).try { |path| language_binding_for(path) }
+      @editor.remote_completion = binding.try(&.client.ready?) || false
+      unless buf && binding
+        @editor.diagnostics = [] of EditorDiagnostic unless @editor.diagnostics.empty?
+        @diagnostics_key = nil
+        return
+      end
+      client = binding.client
+      key = {client.diagnostics_revision, buf.revision, buf.object_id}
+      return if key == @diagnostics_key
+      @diagnostics_key = key
+      encoding = client.position_encoding
+      @editor.diagnostics = client.diagnostics(LSP.uri_for(buf.path || "")).map do |diag|
+        start = LSP::Positions.to_byte(buf, diag.range.start, encoding)
+        finish = LSP::Positions.to_byte(buf, diag.range.finish, encoding)
+        EditorDiagnostic.new(start, {finish, start}.max, buf.point_for_byte(start).row,
+          diag.severity, diag.message, diag.source)
+      end
+    end
+
+    private def service_editor_requests : Nil
+      definition = @editor.take_definition_request
+      hover = @editor.take_hover_request
+      completion = @editor.take_completion_request
+      buf = active_buffer
+      path = buf.try(&.path)
+      return unless buf && path
+      client = language_client_for(path)
+      return unless client && client.ready?
+      uri = LSP.uri_for(path)
+      encoding = client.position_encoding
+      if offset = definition
+        client.definition(uri, LSP::Positions.to_lsp(buf, offset, encoding)) { |locations| jump_to(locations.first?) }
+      end
+      if offset = hover
+        client.hover(uri, LSP::Positions.to_lsp(buf, offset, encoding)) { |info| @editor.show_hover(offset, info.try(&.text)) }
+      end
+      if request = completion
+        position = LSP::Positions.to_lsp(request.buffer, request.cursor, encoding)
+        client.completion(uri, position) { |entries| @editor.merge_completion(request, entries.map(&.to_item)) }
+      end
+    end
+
+    # Opens *location*'s file and moves the cursor to its start.
+    private def jump_to(location : LSP::Location?) : Nil
+      return unless location
+      path = location.path
+      return unless path && File.file?(path)
+      tab = open_file(path)
+      return unless tab.is_a?(CodeBuffer)
+      encoding = language_client_for(path).try(&.position_encoding) || LSP::PositionEncoding::Utf16
+      reveal(tab, LSP::Positions.to_byte(tab, location.range.start, encoding))
+    end
+
+    # Opens *path* and moves the cursor to one-based *line*. Returns the
+    # buffer, or `nil` when the file cannot be opened as text.
+    def reveal_line(path : String, line : Int32) : CodeBuffer?
+      # Adapters report pseudo-paths (such as "/usr/lib/dyld`start") for
+      # frames without source.
+      return unless File.file?(path)
+      tab = open_file(path)
+      return unless tab.is_a?(CodeBuffer)
+      row = (line - 1).clamp(0, tab.line_count - 1)
+      reveal(tab, tab.line_start(row))
+      tab
+    end
+
+    private def reveal(buf : CodeBuffer, offset : Int32) : Nil
+      buf.set_cursor(offset)
+      @editor.ensure_cursor_visible
+      @editor.sync_status
+    end
+
+    private def poll_debugger : Nil
+      session = @debug_session
+      unless session
+        @editor.execution_line = nil
+        return
+      end
+      session.poll
+      location = session.stopped_location
+      key = {session.stop_count, session.selected_frame}
+      if location && key != @debug_key
+        @debug_key = key
+        reveal_line(location[0], location[1])
+      end
+      active = active_path.try { |path| File.expand_path(path) }
+      @editor.execution_line = if location && active == File.expand_path(location[0])
+                                 location[1] - 1
+                               end
+    end
+  end
+end
