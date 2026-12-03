@@ -29,9 +29,8 @@ module Garnet::CodeEditor
     @ui_font : Garnet::Text::FontFamily
     @theme : SyntaxTheme
     @registry : TreeSitter::LanguageRegistry
-    @sidebar_collapsed : Garnet::Signals::State(Bool)?
+    @sidebar : Entity?
     @overlay_root : Entity? = nil
-    @confirm_shown = Garnet::Signals::State(Bool).new(false)
     @confirm_dialog : Entity? = nil
     @confirm_body : Entity? = nil
     @pending_close_index : Int32? = nil
@@ -42,7 +41,7 @@ module Garnet::CodeEditor
                    @theme : SyntaxTheme = SyntaxTheme.zed_one_dark,
                    @registry : TreeSitter::LanguageRegistry = TreeSitter::LanguageRegistry.default,
                    @image_loader : Proc(String, Garnet::Graphics::Texture?)? = nil,
-                   @sidebar_collapsed : Garnet::Signals::State(Bool)? = nil)
+                   @sidebar : Entity? = nil)
       @entity = U::Widgets.panel(U::Style.new(
         layout: L::Style.new(direction: :column, grow: 1_f32, min_width: 0_f32, min_height: 0_f32, basis: 0_f32),
         clip: true, rounded_clip: false))
@@ -53,27 +52,26 @@ module Garnet::CodeEditor
         clip: true, rounded_clip: false))
       @tab_bar << U::BoxStyle.new(fill: @theme.gutter_background, bottom: U::Border.new(1_f32, @theme.gutter_border))
 
-      if collapsed_state = @sidebar_collapsed
+      if sidebar = @sidebar
         expand_btn = U::Widgets.button(style: U::Style.new(
           layout: L::Style.new(width: L::Length.points(26_f32), height: L::Length.points(26_f32),
-            padding: 6_f32, shrink: 0_f32, display: collapsed_state.get),
+            padding: 6_f32, shrink: 0_f32, display: !sidebar[U::Collapsed]?.nil?),
           clip: true, rounded_clip: false))
         expand_btn << U::Icon.new(SIDEBAR_LEFT_CLOSED, @theme.gutter_active_foreground)
         expand_btn << U::Semantics.new(:button, "Expand Files", test_id: "toggle:files")
         expand_btn << U::CursorHint.new(:hand)
         estate = expand_btn[U::Interactive].state
-        escope = U::Scope.new
-        expand_btn << U::Retained.new(escope)
-        escope.bind(collapsed_state) do |closed|
-          expand_btn << expand_btn[U::Style].with_display(closed) unless expand_btn.dead?
+        theme = @theme
+        # Shown only while the sidebar is collapsed.
+        expand_btn << U::Bind.apply(-> { !sidebar.dead? && !sidebar[U::Collapsed]?.nil? }) do |node, closed|
+          node << node[U::Style].with_display(closed)
         end
-        eappearance = Garnet::Signals::Computed(Tuple(Bool, Bool)).new { {estate.hovered.get, estate.pressed.get} }
-        escope.bind(eappearance) do |(hovered, pressed)|
-          fill = pressed ? @theme.popup_selected : (hovered ? @theme.active_line : nil)
-          expand_btn << U::BoxStyle.new(fill: fill, radius: 4_f32) unless expand_btn.dead?
-        end
+        U.bind(expand_btn, U::Bind.apply(-> { {estate.hovered?, estate.pressed?} }, -> { estate.revision }) do |node, (hovered, pressed)|
+          fill = pressed ? theme.popup_selected : (hovered ? theme.active_line : nil)
+          node << U::BoxStyle.new(fill: fill, radius: 4_f32)
+        end)
         estate.on(:click) do |event|
-          event.defer { collapsed_state.set(false); nil }
+          event.defer { sidebar.delete(U::Collapsed) unless sidebar.dead?; nil }
         end
         @tab_bar << expand_btn
       end
@@ -126,7 +124,7 @@ module Garnet::CodeEditor
     end
 
     def confirm_open? : Bool
-      @confirm_shown.get
+      @confirm_dialog.try { |dialog| !dialog.dead? && dialog[U::Shown].shown? } || false
     end
 
     # Requests closing tab *index*, prompting to save if it has unsaved edits.
@@ -174,7 +172,7 @@ module Garnet::CodeEditor
     def dismiss_confirm : Nil
       @pending_close_index = nil
       @pending_quit_callback = nil
-      @confirm_shown.set(false)
+      @confirm_dialog.try { |dialog| dialog << U::Shown.new(false) unless dialog.dead? }
     end
 
     def buffers : Array(CodeBuffer)
@@ -385,7 +383,7 @@ module Garnet::CodeEditor
         return existing
       end
       host = @overlay_root || @entity
-      dialog = U::Widgets.dialog(host, @confirm_shown, 420_f32, 156_f32,
+      dialog = U::Widgets.dialog(host, 420_f32, 156_f32,
         label: "Unsaved changes", alert: true, dismiss_outside: true,
         backdrop: Garnet::Color.new(0_f32, 0_f32, 0_f32, 0.50_f32))
       dialog << U::BoxStyle.new(fill: @theme.popup_background, radius: 8_f32,
@@ -447,7 +445,7 @@ module Garnet::CodeEditor
       actions << discard_btn
       actions << save_btn
       body << actions
-      @confirm_shown.set(true)
+      @confirm_dialog.try { |dialog| dialog << U::Shown.new(true) }
     end
 
     private def dialog_button(text : String, fill : Garnet::Color, fg : Garnet::Color, test_id : String, &action : -> Nil) : Entity

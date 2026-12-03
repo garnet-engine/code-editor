@@ -771,7 +771,7 @@ module Garnet::CodeEditor
       last_line = {first_line + visible_count, buf.line_count - 1}.min
 
       cursor_row, _ = buf.cursor_line_col
-      focused = @editor_surface[U::Interactive].state.focused.get
+      focused = @editor_surface[U::Interactive].state.focused?
       sel = buf.selection
       bracket_pair = focused ? buf.matching_bracket : nil
 
