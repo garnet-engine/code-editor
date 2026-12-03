@@ -6,7 +6,7 @@ module Garnet::CodeEditor
     alias L = Garnet::Layout
 
     private IGNORED_ENTRIES = Set{"node_modules", ".git", ".DS_Store", ".crystal", "bin"}
-    private CHEVRON_RIGHT = Garnet::Vector::Path.build do |path|
+    private CHEVRON_RIGHT   = Garnet::Vector::Path.build do |path|
       path.move_to(0, 0)
       path.line_to(7, 4)
       path.line_to(0, 8)
@@ -178,7 +178,7 @@ module Garnet::CodeEditor
         end
         btn << U::BoxStyle.new(fill: selected ? @theme.popup_selected : nil, radius: 4_f32)
 
-        rel = row.path.lchop(@root_dir).lchop("/")
+        rel = relative_path(row.path)
         btn << U::Semantics.new(:tree_item, row.name, test_id: "file-nav:#{rel}")
 
         if indent > 0_f32
@@ -284,11 +284,17 @@ module Garnet::CodeEditor
         if File.directory?(full)
           collect_filtered(full, query, out_rows)
         elsif entry.downcase.includes?(query)
-          rel = full.lchop(@root_dir).lchop("/")
+          rel = relative_path(full)
           out_rows << TreeRow.new(full, rel, 0, false)
         end
       end
     rescue
+    end
+
+    # *full* relative to the root, with `/` separators on every platform so
+    # row labels and test ids read the same on Windows.
+    private def relative_path(full : String) : String
+      Path[full.lchop(@root_dir)].to_posix.to_s.lchop('/')
     end
 
     private def file_color(name : String) : Garnet::Color

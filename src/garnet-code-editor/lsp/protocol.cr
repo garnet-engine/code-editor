@@ -148,16 +148,58 @@ module Garnet::CodeEditor::LSP
 
   # Returns the `file://` URI for *path*.
   def self.uri_for(path : String) : String
-    "file://#{URI.encode_path(File.expand_path(path))}"
+    {% if flag?(:win32) %}
+      windows_uri_for(File.expand_path(path))
+    {% else %}
+      "file://#{URI.encode_path(File.expand_path(path))}"
+    {% end %}
   end
 
   # Returns the local path of a `file://` *uri*, or `nil` for other schemes.
   def self.path_for(uri : String) : String?
     parsed = URI.parse(uri)
     return unless parsed.scheme == "file"
-    URI.decode(parsed.path)
+    {% if flag?(:win32) %}
+      windows_path_for(parsed)
+    {% else %}
+      URI.decode(parsed.path)
+    {% end %}
   rescue URI::Error
     nil
+  end
+
+  # The `file://` URI for an absolute Windows *path*, in the form language
+  # servers expect: `C:\a b\x.cr` becomes `file:///C:/a%20b/x.cr` and the
+  # UNC path `\\server\share\x.cr` becomes `file://server/share/x.cr`.
+  # `.uri_for` uses this on Windows.
+  def self.windows_uri_for(path : String) : String
+    slashed = path.gsub('\\', '/')
+    if slashed.starts_with?("//")
+      host, _, rest = slashed.lchop("//").partition('/')
+      return "file://#{host}/#{URI.encode_path(rest)}"
+    end
+    if drive = slashed.match(/\A([A-Za-z]):/)
+      return "file:///#{drive[1].upcase}:#{URI.encode_path(slashed[2..])}"
+    end
+    "file://#{URI.encode_path(slashed)}"
+  end
+
+  # The Windows path for a parsed `file://` *uri*: `file:///c%3A/x.cr` and
+  # `file:///C:/x.cr` give `C:\x.cr` (drive letters upper-cased, as
+  # `File.expand_path` usually reports them) and `file://server/share/x.cr`
+  # gives `\\server\share\x.cr`. Paths without a drive or host are
+  # returned decoded but otherwise unchanged. `.path_for` uses this on
+  # Windows.
+  def self.windows_path_for(uri : URI) : String
+    path = URI.decode(uri.path)
+    host = uri.host
+    if host && !host.empty? && host != "localhost"
+      "\\\\#{host}#{path.gsub('/', '\\')}"
+    elsif drive = path.match(/\A\/([A-Za-z]):/)
+      "#{drive[1].upcase}:#{path[3..].gsub('/', '\\')}"
+    else
+      path
+    end
   end
 
   # Flattens `MarkedString`, `MarkedString[]` and `MarkupContent` into plain
