@@ -17,20 +17,23 @@ end
 describe Garnet::CodeEditor::BreakpointStore do
   it "toggles breakpoints per file and tracks changed files by revision" do
     store = Garnet::CodeEditor::BreakpointStore.new
-    store.toggle("/tmp/a.cr", 3).should be_true
-    store.toggle("/tmp/a.cr", 1).should be_true
-    store.lines("/tmp/a.cr").should eq([1, 3])
+    # The store keys files by expanded path (`D:\tmp\a.cr` on Windows).
+    a = File.expand_path("/tmp/a.cr")
+    b = File.expand_path("/tmp/b.cr")
+    store.toggle(a, 3).should be_true
+    store.toggle(a, 1).should be_true
+    store.lines(a).should eq([1, 3])
     mark = store.revision
-    store.toggle("/tmp/a.cr", 3).should be_false
-    store.add("/tmp/b.cr", 9)
-    store.add("/tmp/b.cr", 9)
-    store.changed_since(mark).sort.should eq(["/tmp/a.cr", "/tmp/b.cr"])
+    store.toggle(a, 3).should be_false
+    store.add(b, 9)
+    store.add(b, 9)
+    store.changed_since(mark).sort.should eq([a, b].sort)
     store.size.should eq(2)
-    store.includes?("/tmp/b.cr", 9).should be_true
+    store.includes?(b, 9).should be_true
     mark = store.revision
     store.clear
     store.paths.should be_empty
-    store.changed_since(mark).sort.should eq(["/tmp/a.cr", "/tmp/b.cr"])
+    store.changed_since(mark).sort.should eq([a, b].sort)
   end
 end
 
