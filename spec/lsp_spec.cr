@@ -25,10 +25,29 @@ describe Garnet::CodeEditor::LSP do
     LSP::Positions.to_byte(buf, LSP::Position.new(1, 15), LSP::PositionEncoding::Utf8).should eq(y)
     LSP::Positions.to_byte(buf, LSP::Position.new(1, 999)).should eq(buf.line_end(1))
     LSP::Positions.to_byte(buf, LSP::Position.new(99, 0)).should eq(buf.text.bytesize)
-    uri = LSP.uri_for("/tmp/with space/a.cr")
-    uri.should eq("file:///tmp/with%20space/a.cr")
-    LSP.path_for(uri).should eq("/tmp/with space/a.cr")
+    {% if flag?(:win32) %}
+      uri = LSP.uri_for("C:\\tmp\\with space\\a.cr")
+      uri.should eq("file:///C:/tmp/with%20space/a.cr")
+      LSP.path_for(uri).should eq("C:\\tmp\\with space\\a.cr")
+    {% else %}
+      uri = LSP.uri_for("/tmp/with space/a.cr")
+      uri.should eq("file:///tmp/with%20space/a.cr")
+      LSP.path_for(uri).should eq("/tmp/with space/a.cr")
+    {% end %}
     LSP.path_for("untitled:1").should be_nil
+  end
+
+  it "converts Windows drive and UNC paths to and from file URIs" do
+    LSP.windows_uri_for("C:\\Users\\dev\\my game\\src\\hero.cr").should eq("file:///C:/Users/dev/my%20game/src/hero.cr")
+    LSP.windows_uri_for("d:\\x.cr").should eq("file:///D:/x.cr")
+    LSP.windows_uri_for("\\\\server\\share\\a b.cr").should eq("file://server/share/a%20b.cr")
+    LSP.windows_path_for(URI.parse("file:///C:/Users/dev/my%20game/src/hero.cr")).should eq("C:\\Users\\dev\\my game\\src\\hero.cr")
+    LSP.windows_path_for(URI.parse("file:///c%3A/x.cr")).should eq("C:\\x.cr")
+    LSP.windows_path_for(URI.parse("file://server/share/a%20b.cr")).should eq("\\\\server\\share\\a b.cr")
+    LSP.windows_path_for(URI.parse("file:///tmp/definition.cr")).should eq("/tmp/definition.cr")
+    ["C:\\a\\b.cr", "\\\\host\\share\\c.cr"].each do |path|
+      LSP.windows_path_for(URI.parse(LSP.windows_uri_for(path))).should eq(path)
+    end
   end
 
   it "initializes, syncs documents, stores diagnostics and answers requests" do

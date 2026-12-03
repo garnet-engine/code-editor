@@ -270,6 +270,9 @@ module Garnet::CodeEditor::LSP
     private def store_diagnostics(params : JSON::Any) : Nil
       uri = RPC.get(params, "uri").try(&.as_s?)
       return unless uri
+      # Key file URIs the way `LSP.uri_for` spells them, so lookups match
+      # however the server encodes them (`file:///c%3A/...` on Windows).
+      uri = LSP.path_for(uri).try { |path| LSP.uri_for(path) } || uri
       list = RPC.get(params, "diagnostics").try(&.as_a?) || [] of JSON::Any
       @diagnostics[uri] = list.compact_map { |item| Diagnostic.from_json(item) }
       @diagnostics_revision += 1

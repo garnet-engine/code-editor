@@ -30,6 +30,15 @@ dependencies:
 Then run `shards install`. On macOS the specs need Homebrew's `fribidi`,
 `harfbuzz`, `libunibreak` and `tree-sitter`.
 
+On Windows (x64, MSVC) the same libraries come from [vcpkg](https://vcpkg.io):
+`vcpkg install "harfbuzz[core]" fribidi libunibreak tree-sitter --triplet x64-windows`,
+with `<vcpkg>\installed\x64-windows\lib` on `CRYSTAL_LIBRARY_PATH` and
+`<vcpkg>\installed\x64-windows\bin` on `PATH`. tree-sitter.cr's postinstall
+builds its grammars with `cl`, so run `shards install` from a Developer Command
+Prompt with GNU make on `PATH` (for example `choco install make`). Language
+server and debugger documents use `file:///C:/...` URIs, which map back to
+drive-letter and UNC paths.
+
 ## Usage
 
 ### Editing
