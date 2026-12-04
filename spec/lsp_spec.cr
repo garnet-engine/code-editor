@@ -1,5 +1,6 @@
 require "spec"
 require "file_utils"
+require "garnet-ui/testing"
 require "./support/fonts"
 require "./support/fake_peers"
 
@@ -129,6 +130,45 @@ describe Garnet::CodeEditor::LSP do
     client.failure.should_not be_nil
     client.did_open("file:///x.cr", "crystal", "")
     client.poll
+  end
+
+  it "goes to the definition on a click with the command modifier" do
+    root = temp_dir("lsp-click")
+    hero = File.join(root, "hero.cr")
+    target = File.join(root, "target.cr")
+    File.write(hero, "class Hero\n  def run\n    oops\n  end\nend\n")
+    File.write(target, "# target\n  def landing\nend\n")
+    server = FakePeers::LanguageServer.new
+    server.definition_uri = LSP.uri_for(target)
+    client = LSP::Client.new(server.connection, root_path: root)
+    font = SpecFonts.family
+    pane = Garnet::CodeEditor::CodePane.new(font, font, workspace_root: root)
+    pane.attach_language_client(client, [".cr"])
+    world = Garnet::World.new
+    world.adopt(pane.entity)
+    driver = Garnet::UI::TestDriver.new(pane.entity, 900_f32, 500_f32)
+    buf = pane.open_file(hero).as(Garnet::CodeEditor::CodeBuffer)
+    poll = -> { pane.poll; nil }
+    FakePeers.wait_until(pump: poll) { server.documents.has_key?(LSP.uri_for(hero)) }
+    surface = driver.refresh.accessibility.find!(&.test_id.==("code-editor-surface")).bounds
+    oops = buf.text.byte_index("oops").as(Int32)
+    x, y = pane.editor.point_for_byte(oops + 1).as(Tuple(Float32, Float32))
+
+    # A plain click only moves the cursor.
+    driver.pointer_click(surface.x + x + 1, surface.y + y + 4)
+    pane.active_path.should eq(hero)
+    server.received.includes?("textDocument/definition").should be_false
+
+    driver.router.modifiers = Garnet::UI.primary_modifier
+    driver.pointer_click(surface.x + x + 1, surface.y + y + 4)
+    driver.router.modifiers = Garnet::Input::Modifiers::None
+    FakePeers.wait_until(pump: poll) { pane.active_path == target }
+    pane.editor.definition_modifier?.should be_false
+    pane.detach_language_client(client)
+    client.shutdown
+  ensure
+    driver.try &.close
+    FileUtils.rm_rf(root) if root
   end
 
   it "draws diagnostics, hover, go-to-definition and merged completion in a CodePane" do

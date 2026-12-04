@@ -88,10 +88,9 @@ pane.poll
   hover popup;
 - answers the editor's hover, definition and completion requests.
 
-Go to definition runs on mod+click, or on `pane.editor.go_to_definition`,
-which the host binds to F12. Pointer events carry no modifier keys, so the
-host sets `pane.editor.definition_modifier = true` while Cmd (or Ctrl) is
-held. Server completions merge into the local autocomplete popup.
+Go to definition runs on mod+click (Cmd on macOS, Ctrl elsewhere, read from
+the click's own modifiers), or on `pane.editor.go_to_definition`, which the
+host binds to F12. Server completions merge into the local autocomplete popup.
 
 `LSP::Client` can also be used on its own:
 
