@@ -38,11 +38,11 @@ module Garnet::CodeEditor
     @filtered = ""
     @expanded = Set(String).new
     @list : Entity
-    @sidebar_collapsed : Garnet::Signals::State(Bool)?
+    @collapsible : Bool
 
     def initialize(@root_dir : String, @font : Garnet::Text::FontFamily,
                    @theme : SyntaxTheme = SyntaxTheme.zed_one_dark,
-                   @sidebar_collapsed : Garnet::Signals::State(Bool)? = nil)
+                   @collapsible : Bool = false)
       @root_dir = File.expand_path(@root_dir)
       @expanded.add(@root_dir)
 
@@ -56,7 +56,7 @@ module Garnet::CodeEditor
         clip: true, rounded_clip: false))
       header << U::BoxStyle.new(fill: @theme.gutter_background, bottom: U::Border.new(1_f32, @theme.gutter_border))
 
-      if collapsed_state = @sidebar_collapsed
+      if @collapsible
         toggle_btn = U::Widgets.button(style: U::Style.new(
           layout: L::Style.new(width: L::Length.points(26_f32), height: L::Length.points(26_f32),
             padding: 6_f32, shrink: 0_f32),
@@ -65,15 +65,17 @@ module Garnet::CodeEditor
         toggle_btn << U::Semantics.new(:button, "Collapse Files", test_id: "toggle:files")
         toggle_btn << U::CursorHint.new(:hand)
         tstate = toggle_btn[U::Interactive].state
-        tscope = U::Scope.new
-        toggle_btn << U::Retained.new(tscope)
-        tappearance = Garnet::Signals::Computed(Tuple(Bool, Bool)).new { {tstate.hovered.get, tstate.pressed.get} }
-        tscope.bind(tappearance) do |(hovered, pressed)|
-          fill = pressed ? @theme.popup_selected : (hovered ? @theme.active_line : nil)
-          toggle_btn << U::BoxStyle.new(fill: fill, radius: 4_f32) unless toggle_btn.dead?
+        theme = @theme
+        toggle_btn << U::Bind.apply(-> { {tstate.hovered?, tstate.pressed?} }, -> { tstate.revision }) do |node, (hovered, pressed)|
+          fill = pressed ? theme.popup_selected : (hovered ? theme.active_line : nil)
+          node << U::BoxStyle.new(fill: fill, radius: 4_f32)
         end
+        sidebar = @entity
+        # Collapsing marks this navigator `Collapsed`; a `Widgets.split_pane`
+        # showing it collapses that side, and `CodePane` (given this
+        # entity as its sidebar) shows an expand button.
         tstate.on(:click) do |event|
-          event.defer { collapsed_state.set(true); nil }
+          event.defer { sidebar << U::Collapsed.new; nil }
         end
         header << toggle_btn
       end
@@ -217,13 +219,10 @@ module Garnet::CodeEditor
 
         if selectable
           state = btn[U::Interactive].state
-          scope = U::Scope.new
-          btn << U::Retained.new(scope)
-          scope.bind(state.hovered) do |hovered|
-            unless btn.dead?
-              fill = selected ? @theme.popup_selected : (hovered ? @theme.active_line : nil)
-              btn << U::BoxStyle.new(fill: fill, radius: 4_f32)
-            end
+          theme = @theme
+          btn << U::Bind.apply(-> { state.hovered? }, -> { state.revision }) do |node, hovered|
+            fill = selected ? theme.popup_selected : (hovered ? theme.active_line : nil)
+            node << U::BoxStyle.new(fill: fill, radius: 4_f32)
           end
 
           path = row.path

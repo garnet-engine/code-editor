@@ -10,6 +10,39 @@ private def test_font_family : Garnet::Text::FontFamily
 end
 
 describe Garnet::CodeEditor do
+  it "collapses the file navigator from its header and expands it from the pane" do
+    dir = File.tempname("garnet-collapse")
+    Dir.mkdir_p(dir)
+    font = test_font_family
+    nav = Garnet::CodeEditor::FileNavigator.new(dir, font, collapsible: true)
+    pane = Garnet::CodeEditor::CodePane.new(font, font, workspace_root: dir, sidebar: nav.entity)
+    root = Garnet::UI::Widgets.panel(Garnet::UI::Style.new(
+      layout: Garnet::Layout::Style.new(direction: :row, grow: 1_f32)))
+    root << nav.entity
+    root << pane.entity
+    Garnet::World.new.adopt(root)
+    ui_root = Garnet::UI::Root.new(root)
+    router = Garnet::UI::Router.new
+
+    frame = ui_root.layout(800_f32, 400_f32)
+    router.present(frame)
+    frame.find(test_id: "toggle:files", label: "Expand Files").should be_empty
+    router.activate(frame.find(test_id: "toggle:files", label: "Collapse Files").first).should be_true
+    nav.entity[Garnet::UI::Collapsed]?.should_not be_nil
+
+    frame = ui_root.layout(800_f32, 400_f32)
+    router.present(frame)
+    expand = frame.find(test_id: "toggle:files", label: "Expand Files")
+    expand.size.should eq(1)
+    router.activate(expand.first).should be_true
+    nav.entity[Garnet::UI::Collapsed]?.should be_nil
+    ui_root.layout(800_f32, 400_f32).find(test_id: "toggle:files", label: "Expand Files").should be_empty
+  ensure
+    router.try &.close
+    ui_root.try &.close
+    FileUtils.rm_rf(dir) if dir
+  end
+
   it "edits Crystal code with incremental Tree-Sitter highlighting, undo/redo, and auto-indent" do
     buf = Garnet::CodeEditor::CodeBuffer.new("class Hero\n  def greet\n    \"hi\"\n  end\nend\n", path: "hero.cr")
     buf.language_name.should eq("Crystal")

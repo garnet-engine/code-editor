@@ -51,6 +51,18 @@ nav = Garnet::CodeEditor::FileNavigator.new(project_dir, ui_font)
 nav.on_open_file = ->(path : String) { pane.open_file(path); nil }
 ```
 
+To let the user collapse the navigator, build it with `collapsible: true`
+and pass its entity to the pane as `sidebar:`. Collapsing marks the
+navigator's entity `Garnet::UI::Collapsed`, which a `Widgets.split_pane`
+holding it reads to collapse that side, and the pane shows an expand button
+until the marker is removed:
+
+```crystal
+nav = Garnet::CodeEditor::FileNavigator.new(project_dir, ui_font, collapsible: true)
+pane = Garnet::CodeEditor::CodePane.new(code_font, ui_font, workspace_root: project_dir, sidebar: nav.entity)
+split = Garnet::UI::Widgets.split_pane(nav.entity, pane.entity, 0.2_f32, collapsed_extent: 0_f32)
+```
+
 ### Language servers
 
 Start a client with the project's environment. The client sends
