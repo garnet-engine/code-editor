@@ -45,9 +45,10 @@ module Garnet::CodeEditor
     property breakpoints : BreakpointStore? = nil
     # Zero-based line where the debugger is stopped in this buffer.
     property execution_line : Int32? = nil
-    # Set by the host while the go-to-definition modifier (Cmd on macOS,
-    # Ctrl elsewhere) is held, so a click jumps to the definition. Pointer
-    # events carry no modifiers, so the host mirrors its key state here.
+    # Makes every click jump to the definition, as if the go-to-definition
+    # modifier were held. A click with the platform command modifier (Cmd on
+    # macOS, Ctrl elsewhere, `UI::Event#primary?`) does so on its own; this
+    # remains for hosts that still mirror their key state here.
     property? definition_modifier : Bool = false
     # Whether a language server can answer completion requests for the
     # current buffer, so typing queues `#take_completion_request`.
@@ -609,7 +610,7 @@ module Garnet::CodeEditor
             event.prevent_default
             next
           end
-          if (buf = @buffer) && definition_modifier?
+          if (buf = @buffer) && (event.primary? || definition_modifier?)
             byte = byte_at_point(buf, lx, ly)
             buf.set_cursor(byte)
             go_to_definition(byte)
