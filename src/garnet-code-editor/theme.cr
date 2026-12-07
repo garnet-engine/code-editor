@@ -26,6 +26,10 @@ module Garnet::CodeEditor
     getter breakpoint : Garnet::Color
     getter execution_line : Garnet::Color
     getter execution_marker : Garnet::Color
+    getter tab_accent : Garnet::Color
+    getter sidebar_background : Garnet::Color
+    getter sidebar_header : Garnet::Color
+    getter sidebar_border : Garnet::Color
 
     def self.hex(rgb : UInt32, alpha : Float32 = 1_f32) : Garnet::Color
       r = ((rgb >> 16) & 0xFF) / 255.0
@@ -60,6 +64,10 @@ module Garnet::CodeEditor
       @breakpoint = SyntaxTheme.hex(0xE5484D_u32),
       @execution_line = SyntaxTheme.hex(0x8A6D1F_u32, 0.38_f32),
       @execution_marker = SyntaxTheme.hex(0xF2C94C_u32),
+      @tab_accent = SyntaxTheme.hex(0xF6B47C_u32),
+      @sidebar_background = SyntaxTheme.hex(0x262A30_u32),
+      @sidebar_header = SyntaxTheme.hex(0x1E2228_u32),
+      @sidebar_border = SyntaxTheme.hex(0x3B424D_u32),
     )
     end
 
@@ -146,6 +154,7 @@ module Garnet::CodeEditor
       when "prop"  then color_for("property")
       when "const" then color_for("constant")
       when "var"   then color_for("variable.special")
+      when "shd"   then color_for("string")
       else              @popup_detail
       end
     end

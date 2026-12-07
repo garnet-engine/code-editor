@@ -1,5 +1,6 @@
 module Garnet::CodeEditor
-  record CompletionItem, label : String, kind : String, detail : String = "", insert_text : String? = nil do
+  record CompletionItem, label : String, kind : String, detail : String = "",
+    insert_text : String? = nil, builtin_shard : String? = nil do
     def replacement : String
       insert_text || label
     end
@@ -70,12 +71,14 @@ module Garnet::CodeEditor
       "textureGrad", "textureLod", "textureSize",
     ]
 
-    @workspace_root : String?
+    getter workspace_root : String?
+    property builtin_shards : Hash(String, String) = ShardDependencies::BUILTIN_SHARDS
     @workspace_types = [] of CompletionItem
     @workspace_methods = [] of CompletionItem
     @workspace_indexed = false
 
-    def initialize(@workspace_root : String? = nil)
+    def initialize(@workspace_root : String? = nil,
+                   @builtin_shards : Hash(String, String) = ShardDependencies::BUILTIN_SHARDS)
     end
 
     def workspace_root=(root : String?) : Nil
@@ -103,6 +106,13 @@ module Garnet::CodeEditor
       # Avoid intrusive popups while writing Markdown prose unless explicitly requested
       if !explicit && lang_id == "markdown"
         return {cursor, [] of CompletionItem}
+      end
+
+      # Inside a Crystal `require "..."` statement, complete shard names from
+      # `shard.yml`, `garnet.project.json`, and built-in framework shards.
+      if (lang_id.nil? || lang_id == "crystal") && (req = require_shard_context(buffer, cursor))
+        req_start, req_prefix = req
+        return {req_start, score_and_filter(gather_shard_candidates, req_prefix, limit)}
       end
 
       # Suppress auto-trigger inside comments or string literals via Tree-Sitter AST
@@ -160,6 +170,46 @@ module Garnet::CodeEditor
       remote.each { |item| combined << item if seen.add?(item.label) }
       local.each { |item| combined << item if seen.add?(item.label) }
       score_and_filter(combined, prefix, limit)
+    end
+
+    private def require_shard_context(buffer : CodeBuffer, cursor : Int32) : Tuple(Int32, String)?
+      pt = buffer.point_for_byte(cursor)
+      sb = buffer.line_start(pt.row)
+      return nil if cursor <= sb
+      line_prefix = buffer.text.byte_slice(sb, cursor - sb)
+      match = line_prefix.match(/\A\s*require\s+"([^"]*)\z/)
+      return nil unless match
+      prefix = match[1]
+      return nil if prefix.starts_with?('.') || prefix.starts_with?('/')
+      {cursor - prefix.bytesize, prefix}
+    end
+
+    private def gather_shard_candidates : Array(CompletionItem)
+      root = @workspace_root
+      shard_yml_deps = root ? ShardDependencies.shard_yml_dependencies(root) : Set(String).new
+      project_deps = root ? ShardDependencies.project_json_dependencies(root) : Set(String).new
+
+      items = [] of CompletionItem
+      seen = Set(String).new
+
+      shard_yml_deps.to_a.sort!.each do |name|
+        next unless seen.add?(name)
+        items << CompletionItem.new(name, "shd", "shard.yml")
+      end
+
+      project_deps.to_a.sort!.each do |name|
+        next unless seen.add?(name)
+        is_builtin = @builtin_shards.has_key?(name)
+        detail = is_builtin ? "project · +shard.yml" : "project"
+        items << CompletionItem.new(name, "shd", detail, builtin_shard: is_builtin ? name : nil)
+      end
+
+      @builtin_shards.keys.sort!.each do |name|
+        next unless seen.add?(name)
+        items << CompletionItem.new(name, "shd", "built-in · +shard.yml", builtin_shard: name)
+      end
+
+      items
     end
 
     private def inside_comment_or_string?(buffer : CodeBuffer, cursor : Int32) : Bool

@@ -5,6 +5,7 @@ module Garnet::CodeEditor
     alias U = Garnet::UI
     alias L = Garnet::Layout
 
+    private WATCH_INTERVAL  = 500.milliseconds
     private IGNORED_ENTRIES = Set{"node_modules", ".git", ".DS_Store", ".crystal", "bin"}
     private CHEVRON_RIGHT   = Garnet::Vector::Path.build do |path|
       path.move_to(0, 0)
@@ -39,6 +40,8 @@ module Garnet::CodeEditor
     @expanded = Set(String).new
     @list : Entity
     @collapsible : Bool
+    @last_watch_check : Time::Instant = Time.instant
+    @watched_dirs = {} of String => Tuple(Time, Int32)
 
     def initialize(@root_dir : String, @font : Garnet::Text::FontFamily,
                    @theme : SyntaxTheme = SyntaxTheme.zed_one_dark,
@@ -49,12 +52,13 @@ module Garnet::CodeEditor
       @entity = U::Widgets.panel(U::Style.new(
         layout: L::Style.new(direction: :column, grow: 1_f32, min_width: 0_f32, min_height: 0_f32, basis: 0_f32),
         clip: true, rounded_clip: false))
+      @entity << U::BoxStyle.new(fill: @theme.sidebar_background)
 
       header = U::Widgets.panel(U::Style.new(
         layout: L::Style.new(direction: :row, height: L::Length.points(36_f32),
-          padding: 3_f32, gap: 4_f32, align: :center, shrink: 0_f32),
+          padding: 3_f32, gap: 3_f32, align: :center, shrink: 0_f32),
         clip: true, rounded_clip: false))
-      header << U::BoxStyle.new(fill: @theme.gutter_background, bottom: U::Border.new(1_f32, @theme.gutter_border))
+      header << U::BoxStyle.new(fill: @theme.sidebar_header, bottom: U::Border.new(1_f32, @theme.sidebar_border))
 
       if @collapsible
         toggle_btn = U::Widgets.button(style: U::Style.new(
@@ -67,7 +71,7 @@ module Garnet::CodeEditor
         tstate = toggle_btn[U::Interactive].state
         theme = @theme
         toggle_btn << U::Bind.apply(-> { {tstate.hovered?, tstate.pressed?} }, -> { tstate.revision }) do |node, (hovered, pressed)|
-          fill = pressed ? theme.popup_selected : (hovered ? theme.active_line : nil)
+          fill = pressed ? theme.sidebar_border : (hovered ? theme.sidebar_background : nil)
           node << U::BoxStyle.new(fill: fill, radius: 4_f32)
         end
         sidebar = @entity
@@ -80,19 +84,15 @@ module Garnet::CodeEditor
         header << toggle_btn
       end
 
-      header << U::Widgets.label(U::Label.new("FILES", @font, 11_f32, @theme.gutter_active_foreground),
-        U::Style.new(layout: L::Style.new(grow: 1_f32, min_width: 0_f32, basis: 0_f32, padding: 3_f32),
-          clip: true, rounded_clip: false))
-      refresh_btn = U::Widgets.button(U::Label.new("Refresh", @font, 11.5_f32, @theme.foreground),
-        U::Style.new(layout: L::Style.new(height: L::Length.points(24_f32), padding: 4_f32, shrink: 0_f32),
-          clip: true, rounded_clip: false))
-      refresh_btn << U::BoxStyle.new(fill: @theme.active_line, radius: 4_f32, border: U::Border.new(1_f32, @theme.gutter_border))
-      refresh_btn << U::CursorHint.new(:hand)
-      refresh_btn << U::Semantics.new(:button, "Refresh files", test_id: "file-nav-refresh")
-      refresh_btn[U::Interactive].state.on(:click) do |event|
-        event.defer { rebuild; nil }
-      end
-      header << refresh_btn
+      files_tab = U::Widgets.panel(U::Style.new(
+        layout: L::Style.new(height: L::Length.points(30_f32), padding: 5_f32,
+          align: :center, justify: :center, shrink: 0_f32),
+        clip: true, rounded_clip: false))
+      files_tab << U::BoxStyle.new(fill: @theme.sidebar_background, bottom: U::Border.new(2_f32, @theme.tab_accent))
+      files_tab << U::Semantics.new(:tab, "Files", test_id: "code-files-tab")
+      files_tab << U::Widgets.label(U::Label.new("Files", @font, 14_f32, @theme.foreground),
+        U::Style.new(layout: L::Style.new(shrink: 0_f32), clip: true, rounded_clip: false))
+      header << files_tab
       @entity << header
 
       body = U::Widgets.panel(U::Style.new(
@@ -101,15 +101,48 @@ module Garnet::CodeEditor
         clip: true, rounded_clip: false))
 
       @filter = U::TextField.new("", @font, 12.5_f32)
-      filter_node = U::Widgets.text_field(@filter, U::Style.new(
-        layout: L::Style.new(height: L::Length.points(28_f32), padding: 5_f32, shrink: 0_f32),
+      filter_box = U::Widgets.panel(U::Style.new(
+        layout: L::Style.new(direction: :row, align: :center, height: L::Length.points(28_f32),
+          padding: 3_f32, gap: 2_f32, shrink: 0_f32),
         clip: true, rounded_clip: false))
-      filter_node << U::BoxStyle.new(fill: @theme.gutter_background, radius: 4_f32, border: U::Border.new(1_f32, @theme.gutter_border))
+      filter_box << U::BoxStyle.new(fill: @theme.sidebar_header, radius: 4_f32, border: U::Border.new(1_f32, @theme.sidebar_border))
+      filter_node = U::Widgets.text_field(@filter, U::Style.new(
+        layout: L::Style.new(grow: 1_f32, min_width: 0_f32, basis: 0_f32,
+          height: L::Length.points(22_f32), padding: 2_f32),
+        clip: true, rounded_clip: false))
       filter_node << U::Semantics.new(:text_field, "Filter files", test_id: "file-nav-filter")
-      body << filter_node
+      filter_box << filter_node
+
+      clear_btn = U::Widgets.button(style: U::Style.new(
+        layout: L::Style.new(width: L::Length.points(20_f32), height: L::Length.points(20_f32),
+          align: :center, justify: :center, shrink: 0_f32),
+        clip: true, rounded_clip: false))
+      clear_btn << U::CursorHint.new(:hand)
+      clear_btn << U::Semantics.new(:button, "Clear filter", test_id: "file-nav-clear")
+      clear_icon = U::Widgets.panel(U::Style.new(
+        layout: L::Style.new(width: L::Length.points(8_f32), height: L::Length.points(8_f32), shrink: 0_f32)))
+      clear_icon << U::Icon.new(FileIcons::CLEAR_X, @theme.gutter_active_foreground)
+      clear_btn << clear_icon
+      filter_ref = @filter
+      cstate = clear_btn[U::Interactive].state
+      ctheme = @theme
+      clear_btn << U::Bind.apply(-> { {!filter_ref.buffer.text.empty?, cstate.hovered?} }) do |node, (visible, hovered)|
+        node << node[U::Style].with_display(visible)
+        node << U::BoxStyle.new(fill: hovered ? ctheme.active_line : nil, radius: 3_f32)
+      end
+      cstate.on(:click) do |event|
+        event.defer do
+          @filter.buffer.replace_all("")
+          sync_filter
+          nil
+        end
+      end
+      filter_box << clear_btn
+      body << filter_box
 
       @list = U::Widgets.scroll_view(L::Style.new(direction: :column, grow: 1_f32, min_width: 0_f32,
         min_height: 0_f32, basis: 0_f32, gap: 1_f32))
+      wire_tree_background_menu
       body << @list
       @entity << body
 
@@ -136,7 +169,20 @@ module Garnet::CodeEditor
       if @filtered != @filter.buffer.text
         @filtered = @filter.buffer.text
         rebuild
+        return
       end
+      poll_watched_directories
+    end
+
+    # Checks open directories for added, removed, or renamed entries and
+    # rebuilds the file tree automatically when anything changed.
+    def poll_watched_directories(now : Time::Instant = Time.instant, *, force : Bool = false) : Bool
+      return false if !force && (now - @last_watch_check) < WATCH_INTERVAL
+      @last_watch_check = now
+      current = capture_watched_dirs
+      return false if current == @watched_dirs
+      rebuild
+      true
     end
 
     def toggle_directory(path : String) : Nil
@@ -149,6 +195,8 @@ module Garnet::CodeEditor
     end
 
     def rebuild : Nil
+      @watched_dirs = capture_watched_dirs
+      @last_watch_check = Time.instant
       @list.children.to_a.each &.kill!
       rows = [] of TreeRow
       query = @filter.buffer.text.strip.downcase
@@ -158,7 +206,11 @@ module Garnet::CodeEditor
         collect_filtered(@root_dir, query, rows)
       end
 
-      if rows.empty?
+      if root_inline = inline_create_row(@root_dir, 0)
+        @list << root_inline
+      end
+
+      if rows.empty? && @inline_action.none?
         empty_lbl = U::Widgets.label(U::Label.new("No matching files", @font, 12_f32, @theme.gutter_foreground),
           U::Style.new(layout: L::Style.new(padding: 6_f32), clip: true, rounded_clip: false))
         @list << empty_lbl
@@ -166,6 +218,10 @@ module Garnet::CodeEditor
       end
 
       rows.each do |row|
+        if rename_row = inline_rename_row?(row)
+          @list << rename_row
+          next
+        end
         kind = row.directory ? FileKind::Text : FileKind.classify(row.path)
         selectable = row.directory || kind.text? || (@allow_images && kind.image?)
         selected = !row.directory && selectable && @active_path == row.path
@@ -174,11 +230,10 @@ module Garnet::CodeEditor
           layout: L::Style.new(direction: :row, height: L::Length.points(25_f32),
             padding: 4_f32, gap: 6_f32, align: :center, shrink: 0_f32),
           clip: true, rounded_clip: false))
-        if selectable
-          btn << U::Interactive.new
-          btn << U::CursorHint.new(:hand)
-        end
+        btn << U::Interactive.new
+        btn << U::CursorHint.new(:hand) if selectable
         btn << U::BoxStyle.new(fill: selected ? @theme.popup_selected : nil, radius: 4_f32)
+        wire_row_context_menu(btn, row, selectable)
 
         rel = relative_path(row.path)
         btn << U::Semantics.new(:tree_item, row.name, test_id: "file-nav:#{rel}")
@@ -197,15 +252,22 @@ module Garnet::CodeEditor
             clip: false, rounded_clip: false))
           chev << U::Icon.new(open ? CHEVRON_DOWN : CHEVRON_RIGHT, @theme.gutter_active_foreground)
           btn << chev
+          folder_spec = FileIcons.folder(open)
+          folder_icon = U::Widgets.panel(U::Style.new(
+            layout: L::Style.new(width: L::Length.points(14_f32), height: L::Length.points(14_f32), shrink: 0_f32),
+            clip: false, rounded_clip: false))
+          folder_icon << U::Icon.new(folder_spec.path, folder_spec.color)
+          btn << folder_icon
           btn << U::Widgets.label(U::Label.new(row.name, @font, 12.5_f32, @theme.foreground),
             U::Style.new(layout: L::Style.new(grow: 1_f32, min_width: 0_f32, basis: 0_f32), clip: true, rounded_clip: false))
         else
-          dot_color = selectable ? file_color(row.name) : @theme.gutter_foreground
-          dot = U::Widgets.panel(U::Style.new(
-            layout: L::Style.new(width: L::Length.points(6_f32), height: L::Length.points(6_f32), shrink: 0_f32),
+          spec = FileIcons.for_path(row.path)
+          icon_color = selectable ? spec.color : @theme.gutter_foreground
+          icon_box = U::Widgets.panel(U::Style.new(
+            layout: L::Style.new(width: L::Length.points(14_f32), height: L::Length.points(14_f32), shrink: 0_f32),
             clip: false, rounded_clip: false))
-          dot << U::BoxStyle.new(fill: dot_color, radius: 3_f32)
-          btn << dot
+          icon_box << U::Icon.new(spec.path, icon_color)
+          btn << icon_box
           color = if !selectable
                     @theme.gutter_foreground
                   elsif selected
@@ -242,6 +304,11 @@ module Garnet::CodeEditor
         end
 
         @list << btn
+        if row.directory && @expanded.includes?(row.path)
+          if child_inline = inline_create_row(row.path, row.depth + 1)
+            @list << child_inline
+          end
+        end
       end
     end
 
@@ -290,30 +357,33 @@ module Garnet::CodeEditor
     rescue
     end
 
+    private def capture_watched_dirs : Hash(String, Tuple(Time, Int32))
+      state = {} of String => Tuple(Time, Int32)
+      @expanded.each do |dir|
+        next unless Dir.exists?(dir)
+        if sig = directory_signature(dir)
+          state[dir] = sig
+        end
+      end
+      state
+    end
+
+    private def directory_signature(dir : String) : Tuple(Time, Int32)?
+      info = File.info(dir)
+      count = 0
+      Dir.each_child(dir) do |entry|
+        next if IGNORED_ENTRIES.includes?(entry) || entry.starts_with?('.')
+        count += 1
+      end
+      {info.modification_time, count}
+    rescue
+      nil
+    end
+
     # *full* relative to the root, with `/` separators on every platform so
     # row labels and test ids read the same on Windows.
     private def relative_path(full : String) : String
       Path[full.lchop(@root_dir)].to_posix.to_s.lchop('/')
-    end
-
-    private def file_color(name : String) : Garnet::Color
-      base = name.downcase
-      return @theme.color_for("string") if base == "build" || base.starts_with?("build-")
-      case File.extname(base)
-      when ".cr", ".ecr" then @theme.color_for("function")
-      when ".glsl", ".vert", ".frag", ".comp", ".geom", ".tesc", ".tese"
-        @theme.color_for("property")
-      when ".json", ".gltf" then @theme.color_for("type")
-      when ".yml", ".yaml", ".toml", ".lock"
-        @theme.color_for("operator")
-      when ".svg", ".xml", ".plist"
-        @theme.color_for("keyword")
-      when ".md", ".markdown", ".sh", ".bash", ".zsh", ".txt"
-        @theme.color_for("string")
-      when ".png", ".jpg"
-        @theme.color_for("constant")
-      else @theme.gutter_active_foreground
-      end
     end
   end
 end

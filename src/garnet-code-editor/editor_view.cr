@@ -20,9 +20,21 @@ module Garnet::CodeEditor
 
     private record CachedLine, text : String, spans_hash : UInt64, drawing : G::Drawing, width : Float32
     private record PopupRect, x : Float32, y : Float32, width : Float32, height : Float32, row_height : Float32
+    private record WrapSegment, row : Int32, seg_index : Int32, start_rel : Int32, end_rel : Int32
+
+    private class WrapLayout
+      getter key : Tuple(UInt64, UInt64, Int32)
+      getter segments : Array(WrapSegment)
+      getter row_first : Array(Int32)
+      getter row_count : Array(Int32)
+
+      def initialize(@key, @segments, @row_first, @row_count)
+      end
+    end
 
     getter entity : Entity
     getter editor_surface : Entity
+    getter status_right : Entity
     getter buffer : CodeBuffer?
     getter theme : SyntaxTheme
     getter autocomplete : AutocompleteEngine
@@ -30,9 +42,16 @@ module Garnet::CodeEditor
     getter completion_index = 0
     getter scroll_y : Float32 = 0_f32
     getter scroll_x : Float32 = 0_f32
+    getter? word_wrap : Bool = false
+    getter? diagnostics_enabled : Bool = true
+    getter? show_diagnostic_squiggles : Bool = true
+    getter? show_diagnostic_markers : Bool = true
+    getter? show_hover_diagnostics : Bool = true
 
     property on_save : Proc(CodeBuffer, Nil)?
     property on_buffer_change : Proc(CodeBuffer, Nil)?
+    property on_shard_added : Proc(String, Nil)?
+    property on_view_options_change : Proc(Nil)?
 
     # How long the pointer rests before a hover request.
     HOVER_DELAY = 350.milliseconds
@@ -73,7 +92,8 @@ module Garnet::CodeEditor
     @line_height : Float32
     @ascent : Float32
     @char_width : Float32
-    @gutter_width : Float32 = 52_f32
+    @gutter_width : Float32 = 30_f32
+    @gutter_pad_x : Float32 = 8_f32
     @marker_width : Float32 = 16_f32
     @text_pad_x : Float32 = 12_f32
     @text_pad_y : Float32 = 8_f32
@@ -81,8 +101,14 @@ module Garnet::CodeEditor
     @viewport_w : Float32 = 800_f32
     @viewport_h : Float32 = 500_f32
     @line_cache = {} of Int32 => CachedLine
-    @gutter_cache = {} of Tuple(Int32, Bool) => G::Drawing
+    @wrap_line_cache = {} of Tuple(Int32, Int32, Int32) => CachedLine
+    @wrap_layout : WrapLayout? = nil
+    @highlights_key : Tuple(UInt64, UInt64, Int32, Int32)? = nil
+    @highlights_cache = [] of TreeSitter::HighlightSpan
+    @gutter_cache = {} of Tuple(Int32, Bool) => Tuple(G::Drawing, Float32)
     @status_bar : Entity
+    @status_left : Entity
+    @status_right : Entity
     @status_text : String = ""
 
     @completion_prefix_start : Int32 = 0
@@ -111,10 +137,19 @@ module Garnet::CodeEditor
         layout: L::Style.new(grow: 1_f32, min_width: 0_f32, min_height: 0_f32, basis: 0_f32),
         clip: true, rounded_clip: false))
       @status_bar = U::Widgets.panel(U::Style.new(
-        layout: L::Style.new(direction: :row, height: L::Length.points(24_f32),
-          padding: 4_f32, gap: 12_f32, align: :center, shrink: 0_f32),
+        layout: L::Style.new(direction: :row, height: L::Length.points(26_f32),
+          padding: 4_f32, gap: 8_f32, align: :center, shrink: 0_f32),
         clip: true, rounded_clip: false))
       @status_bar << U::BoxStyle.new(fill: @theme.status_background, top: U::Border.new(1_f32, @theme.gutter_border))
+      @status_left = U::Widgets.panel(U::Style.new(
+        layout: L::Style.new(direction: :row, grow: 1_f32, min_width: 0_f32, basis: 0_f32,
+          align: :center, gap: 8_f32),
+        clip: true, rounded_clip: false))
+      @status_right = U::Widgets.panel(U::Style.new(
+        layout: L::Style.new(direction: :row, align: :center, gap: 6_f32, shrink: 0_f32),
+        clip: true, rounded_clip: false))
+      @status_bar << @status_left
+      @status_bar << @status_right
 
       @editor_surface << U::BoxStyle.new(fill: @theme.background)
       @editor_surface << U::Interactive.new
@@ -138,6 +173,8 @@ module Garnet::CodeEditor
       return if @buffer.same?(buf)
       @buffer = buf
       @line_cache.clear
+      @wrap_line_cache.clear
+      @wrap_layout = nil
       @scroll_y = 0_f32
       @scroll_x = 0_f32
       @diagnostics = [] of EditorDiagnostic
@@ -149,6 +186,82 @@ module Garnet::CodeEditor
       dismiss_completion
       ensure_cursor_visible
       rebuild_status
+    end
+
+    def word_wrap=(enabled : Bool) : Bool
+      return @word_wrap if @word_wrap == enabled
+      anchor_row : Int32? = nil
+      sub_px = 0_f32
+      if (buf = @buffer) && buf.line_count > 0 && @line_height > 0_f32
+        top_vis = (@scroll_y / @line_height).floor.to_i
+        sub_px = @scroll_y - top_vis * @line_height
+        if @word_wrap
+          layout = ensure_wrap_layout(buf)
+          if !layout.segments.empty?
+            seg = layout.segments[top_vis.clamp(0, layout.segments.size - 1)]
+            anchor_row = seg.row
+            sub_px = 0_f32 if seg.seg_index > 0
+          end
+        else
+          anchor_row = top_vis.clamp(0, buf.line_count - 1)
+        end
+      end
+
+      @word_wrap = enabled
+      @wrap_layout = nil
+      @wrap_line_cache.clear
+      @scroll_x = 0_f32 if enabled
+
+      if (row = anchor_row) && (buf = @buffer)
+        if enabled
+          layout = ensure_wrap_layout(buf)
+          if row < layout.row_first.size
+            @scroll_y = layout.row_first[row] * @line_height + sub_px
+          end
+        else
+          @scroll_y = row * @line_height + sub_px
+        end
+        clamp_scroll
+      else
+        ensure_cursor_visible
+      end
+
+      rebuild_status
+      @on_view_options_change.try &.call
+      @word_wrap
+    end
+
+    def toggle_word_wrap : Bool
+      self.word_wrap = !@word_wrap
+    end
+
+    def diagnostics_enabled=(enabled : Bool) : Bool
+      return @diagnostics_enabled if @diagnostics_enabled == enabled
+      @diagnostics_enabled = enabled
+      rebuild_status
+      @on_view_options_change.try &.call
+      @diagnostics_enabled
+    end
+
+    def show_diagnostic_squiggles=(enabled : Bool) : Bool
+      return @show_diagnostic_squiggles if @show_diagnostic_squiggles == enabled
+      @show_diagnostic_squiggles = enabled
+      @on_view_options_change.try &.call
+      @show_diagnostic_squiggles
+    end
+
+    def show_diagnostic_markers=(enabled : Bool) : Bool
+      return @show_diagnostic_markers if @show_diagnostic_markers == enabled
+      @show_diagnostic_markers = enabled
+      @on_view_options_change.try &.call
+      @show_diagnostic_markers
+    end
+
+    def show_hover_diagnostics=(enabled : Bool) : Bool
+      return @show_hover_diagnostics if @show_hover_diagnostics == enabled
+      @show_hover_diagnostics = enabled
+      @on_view_options_change.try &.call
+      @show_hover_diagnostics
     end
 
     def completion_open? : Bool
@@ -164,7 +277,7 @@ module Garnet::CodeEditor
       return false unless buf
       buf.insert(value)
       ensure_cursor_visible
-      if !value.empty? && !value.includes?('\n') && (ch = value[-1]; ch.alphanumeric? || ch == '_' || ch == '.' || ch == ':' || ch == '@')
+      if !value.empty? && !value.includes?('\n') && completion_trigger_char?(value[-1])
         trigger_completion(explicit: false)
       else
         dismiss_completion
@@ -351,7 +464,7 @@ module Garnet::CodeEditor
       @local_items = items
       @completion_items = items
       @completion_index = 0
-      queue_remote_completion(buf, prefix_start, explicit, items) if remote_completion?
+      queue_remote_completion(buf, prefix_start, explicit, items) if remote_completion? && !items.any? { |item| item.kind == "shd" }
       @popup_rect = nil if @completion_items.empty?
       rebuild_status
     end
@@ -386,8 +499,9 @@ module Garnet::CodeEditor
       buf = @buffer
       return unless buf
       row = buf.point_for_byte(offset.clamp(0, buf.text.bytesize)).row
-      x = @gutter_width + @text_pad_x - @scroll_x + x_for_byte(buf, row, offset)
-      {x, @text_pad_y + row * @line_height - @scroll_y}
+      vis_row, rel_x = visual_pos_for_byte(buf, row, offset)
+      x = @gutter_width + @text_pad_x - (@word_wrap ? 0_f32 : @scroll_x) + rel_x
+      {x, @text_pad_y + vis_row * @line_height - @scroll_y}
     end
 
     # Requests a jump to the definition of the symbol at the cursor (bind
@@ -449,7 +563,11 @@ module Garnet::CodeEditor
     def hover_lines(now : Time::Instant = Time.instant) : Array(String)
       offset = resting_hover_byte(now)
       return [] of String unless offset
-      lines = diagnostics_at(offset).map { |diag| diagnostic_label(diag) }
+      lines = if @diagnostics_enabled && @show_hover_diagnostics
+                diagnostics_at(offset).map { |diag| diagnostic_label(diag) }
+              else
+                [] of String
+              end
       if text = @hover_text
         lines << "" unless lines.empty?
         lines.concat(text.lines.first(16))
@@ -494,17 +612,36 @@ module Garnet::CodeEditor
       item = @completion_items[index]
       sb = @completion_prefix_start.clamp(0, buf.cursor)
       buf.replace(sb...buf.cursor, item.replacement, coalescible: false)
+      finish_shard_completion(buf, item) if item.kind == "shd"
       dismiss_completion
       ensure_cursor_visible
       notify_change(buf)
       true
     end
 
+    private def completion_trigger_char?(ch : Char) : Bool
+      ch.alphanumeric? || ch == '_' || ch == '.' || ch == ':' || ch == '@' || ch == '"' || ch == '-' || ch == '/'
+    end
+
+    private def finish_shard_completion(buf : CodeBuffer, item : CompletionItem) : Nil
+      if buf.cursor < buf.text.bytesize && buf.text.byte_at(buf.cursor) == '"'.ord
+        buf.set_cursor(buf.cursor + 1)
+      else
+        buf.replace(buf.cursor...buf.cursor, "\"", coalescible: false)
+      end
+      if (shard = item.builtin_shard) && (root = @autocomplete.workspace_root)
+        if ShardDependencies.ensure_dependency(root, shard, @autocomplete.builtin_shards)
+          @on_shard_added.try &.call(shard)
+        end
+      end
+    end
+
     def ensure_cursor_visible : Nil
       buf = @buffer
       return unless buf
       row, _ = buf.cursor_line_col
-      caret_top = @text_pad_y + row * @line_height
+      vis_row, caret_x = visual_pos_for_byte(buf, row, buf.cursor)
+      caret_top = @text_pad_y + vis_row * @line_height
       caret_bottom = caret_top + @line_height
       view_h = {@viewport_h, @line_height * 2}.max
 
@@ -515,7 +652,10 @@ module Garnet::CodeEditor
       end
       clamp_scroll
 
-      caret_x = x_for_byte(buf, row, buf.cursor)
+      if @word_wrap
+        @scroll_x = 0_f32
+        return
+      end
       text_w = {@viewport_w - @gutter_width - @text_pad_x * 2, 40_f32}.max
       if caret_x < @scroll_x
         @scroll_x = {caret_x - 24_f32, 0_f32}.max
@@ -564,13 +704,24 @@ module Garnet::CodeEditor
     # The byte under a point when it is over a word or a diagnostic, else nil.
     private def text_byte_at(buf : CodeBuffer, lx : Float32, ly : Float32) : Int32?
       return if lx < @gutter_width
-      row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
-      return unless 0 <= row < buf.line_count
-      offset = byte_at_point(buf, lx, ly)
-      rel_x = lx - @gutter_width - @text_pad_x + @scroll_x
-      return if rel_x > x_for_byte(buf, row, buf.line_end(row)) + @char_width
+      if @word_wrap
+        layout = ensure_wrap_layout(buf)
+        vis_row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
+        return unless 0 <= vis_row < layout.segments.size
+        seg = layout.segments[vis_row]
+        offset = byte_at_point(buf, lx, ly)
+        rel_x = lx - @gutter_width - @text_pad_x
+        seg_w = measure_text(slice_expanded(buf.line_text(seg.row), seg.start_rel, seg.end_rel))
+        return if rel_x > seg_w + @char_width
+      else
+        row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
+        return unless 0 <= row < buf.line_count
+        offset = byte_at_point(buf, lx, ly)
+        rel_x = lx - @gutter_width - @text_pad_x + @scroll_x
+        return if rel_x > x_for_byte(buf, row, buf.line_end(row)) + @char_width
+      end
       word_start, word_end = buf.word_bounds_at(offset)
-      return offset if word_end > word_start || !diagnostics_at(offset).empty?
+      return offset if word_end > word_start || (@diagnostics_enabled && @show_hover_diagnostics && !diagnostics_at(offset).empty?)
       nil
     end
 
@@ -583,8 +734,16 @@ module Garnet::CodeEditor
       store = @breakpoints
       path = buf.path
       return unless store && path
-      row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
-      return unless 0 <= row < buf.line_count
+      row = if @word_wrap
+              layout = ensure_wrap_layout(buf)
+              vis_row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
+              return unless 0 <= vis_row < layout.segments.size
+              layout.segments[vis_row].row
+            else
+              r = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i
+              return unless 0 <= r < buf.line_count
+              r
+            end
       store.toggle(path, row + 1)
     end
 
@@ -690,9 +849,13 @@ module Garnet::CodeEditor
       old_y = @scroll_y
       old_x = @scroll_x
       @scroll_y += dy
-      @scroll_x += dx
+      @scroll_x += dx unless @word_wrap
       clamp_scroll
       {@scroll_x - old_x, @scroll_y - old_y}
+    end
+
+    private def visual_line_count(buf : CodeBuffer) : Int32
+      @word_wrap ? ensure_wrap_layout(buf).segments.size : buf.line_count
     end
 
     private def clamp_scroll : Nil
@@ -702,13 +865,122 @@ module Garnet::CodeEditor
         @scroll_x = 0_f32
         return
       end
-      total_h = @text_pad_y * 2 + buf.line_count * @line_height + @line_height * 3
+      total_h = @text_pad_y * 2 + visual_line_count(buf) * @line_height + @line_height * 3
       max_y = {total_h - @viewport_h, 0_f32}.max
       @scroll_y = @scroll_y.clamp(0_f32, max_y)
-      @scroll_x = {@scroll_x, 0_f32}.max
+      @scroll_x = @word_wrap ? 0_f32 : {@scroll_x, 0_f32}.max
+    end
+
+    private def wrap_columns : Int32
+      avail = {@viewport_w - @gutter_width - @text_pad_x * 2_f32 - 12_f32, @char_width * 8_f32}.max
+      (avail / @char_width).floor.to_i.clamp(8, 2000)
+    end
+
+    private def ensure_wrap_layout(buf : CodeBuffer) : WrapLayout
+      cols = wrap_columns
+      key = {buf.object_id, buf.revision, cols}
+      if cached = @wrap_layout
+        return cached if cached.key == key
+      end
+      segments = Array(WrapSegment).new(buf.line_count)
+      row_first = Array(Int32).new(buf.line_count, 0)
+      row_count = Array(Int32).new(buf.line_count, 1)
+      buf.line_count.times do |row|
+        row_first[row] = segments.size
+        line = buf.line_text(row)
+        if line.empty?
+          segments << WrapSegment.new(row, 0, 0, 0)
+          row_count[row] = 1
+          next
+        end
+        seg_idx = 0
+        seg_start = 0
+        col = 0
+        last_break_byte = -1
+        cols_after_break = 0
+        byte = 0
+        line.each_char do |ch|
+          ch_cols = ch == '\t' ? 2 : 1
+          if col + ch_cols > cols && byte > seg_start
+            if last_break_byte > seg_start
+              segments << WrapSegment.new(row, seg_idx, seg_start, last_break_byte)
+              seg_idx += 1
+              seg_start = last_break_byte
+              col = cols_after_break
+              last_break_byte = -1
+              cols_after_break = 0
+            else
+              segments << WrapSegment.new(row, seg_idx, seg_start, byte)
+              seg_idx += 1
+              seg_start = byte
+              col = 0
+              last_break_byte = -1
+              cols_after_break = 0
+            end
+          end
+          col += ch_cols
+          byte += ch.bytesize
+          if ch == ' ' || ch == '\t' || ch == ',' || ch == ';' || ch == ')' || ch == ']' || ch == '}' || ch == '/'
+            last_break_byte = byte
+            cols_after_break = 0
+          elsif last_break_byte >= 0
+            cols_after_break += ch_cols
+          end
+        end
+        segments << WrapSegment.new(row, seg_idx, seg_start, line.bytesize)
+        row_count[row] = seg_idx + 1
+      end
+      layout = WrapLayout.new(key, segments, row_first, row_count)
+      @wrap_layout = layout
+      layout
+    end
+
+    private def visual_pos_for_byte(buf : CodeBuffer, row : Int32, byte_offset : Int32) : Tuple(Int32, Float32)
+      return {row, x_for_byte(buf, row, byte_offset)} unless @word_wrap
+      layout = ensure_wrap_layout(buf)
+      clamped_row = row.clamp(0, buf.line_count - 1)
+      sb = buf.line_start(clamped_row)
+      line = buf.line_text(clamped_row)
+      rel = (byte_offset - sb).clamp(0, line.bytesize)
+      first = layout.row_first[clamped_row]
+      count = layout.row_count[clamped_row]
+      chosen = first + count - 1
+      count.times do |i|
+        seg = layout.segments[first + i]
+        if rel < seg.end_rel || i == count - 1
+          chosen = first + i
+          break
+        end
+      end
+      seg = layout.segments[chosen]
+      prefix = slice_expanded(line, seg.start_rel, rel)
+      {chosen, measure_text(prefix)}
     end
 
     private def byte_at_point(buf : CodeBuffer, lx : Float32, ly : Float32) : Int32
+      if @word_wrap
+        layout = ensure_wrap_layout(buf)
+        vis_row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i.clamp(0, layout.segments.size - 1)
+        seg = layout.segments[vis_row]
+        sb = buf.line_start(seg.row)
+        rel_x = lx - @gutter_width - @text_pad_x
+        return sb + seg.start_rel if rel_x <= 0_f32
+        line = buf.line_text(seg.row)
+        slice = seg.end_rel > seg.start_rel ? line.byte_slice(seg.start_rel, seg.end_rel - seg.start_rel) : ""
+        return sb + seg.start_rel if slice.empty?
+        x = 0_f32
+        byte = 0
+        slice.each_char do |ch|
+          seg_str = ch == '\t' ? "  " : ch.to_s
+          w = measure_text(seg_str)
+          if rel_x < x + w * 0.5_f32
+            return sb + seg.start_rel + byte
+          end
+          x += w
+          byte += ch.bytesize
+        end
+        return sb + seg.end_rel
+      end
       row = ((ly + @scroll_y - @text_pad_y) / @line_height).floor.to_i.clamp(0, buf.line_count - 1)
       rel_x = lx - @gutter_width - @text_pad_x + @scroll_x
       sb = buf.line_start(row)
@@ -763,9 +1035,16 @@ module Garnet::CodeEditor
         return
       end
 
-      digits = {buf.line_count.to_s.size, 3}.max
-      @gutter_width = (digits * @char_width + 24_f32 + @marker_width).ceil
+      last_line_num = {buf.line_count, 1}.max
+      _, last_num_w = gutter_entry(last_line_num, false)
+      marker_pad = has_gutter_markers?(buf) ? @marker_width : 0_f32
+      @gutter_width = (marker_pad + @gutter_pad_x * 2_f32 + last_num_w).ceil
       clamp_scroll
+
+      if @word_wrap
+        paint_editor_wrapped(canvas, buf, w, h)
+        return
+      end
 
       first_line = {((@scroll_y - @text_pad_y) / @line_height).floor.to_i, 0}.max
       visible_count = (h / @line_height).ceil.to_i + 2
@@ -788,8 +1067,8 @@ module Garnet::CodeEditor
         fill_rect(canvas, @gutter_width, ey, {w - @gutter_width, 0_f32}.max, @line_height, @theme.execution_line)
       end
 
-      # 2. Query Tree-Sitter highlights ONLY for the visible line range!
-      spans = buf.highlights_for_lines(first_line, last_line)
+      # 2. Query Tree-Sitter highlights ONLY for the visible line range (cached per buffer revision + range).
+      spans = cached_highlights(buf, first_line, last_line)
 
       # 3. Draw selection, matching brackets, and highlighted code lines
       text_origin_x = @gutter_width + @text_pad_x - @scroll_x
@@ -849,7 +1128,9 @@ module Garnet::CodeEditor
       end
 
       # 3b. Diagnostic underlines
-      paint_diagnostic_underlines(canvas, buf, first_line, last_line, text_origin_x)
+      if @diagnostics_enabled && @show_diagnostic_squiggles
+        paint_diagnostic_underlines(canvas, buf, first_line, last_line, text_origin_x)
+      end
 
       # 4. Caret bar
       caret_x = text_origin_x + x_for_byte(buf, cursor_row, buf.cursor)
@@ -870,10 +1151,8 @@ module Garnet::CodeEditor
         ly = @text_pad_y + row * @line_height - @scroll_y
         num = row + 1
         active = row == cursor_row
-        num_str = num.to_s
-        num_w = num_str.size * @char_width
-        gx = @gutter_width - 12_f32 - num_w
-        drawing = gutter_drawing(num, active)
+        drawing, num_w = gutter_entry(num, active)
+        gx = @gutter_width - @gutter_pad_x - num_w
         canvas.save do
           canvas.translate(gx, ly)
           canvas.draw(drawing)
@@ -903,6 +1182,282 @@ module Garnet::CodeEditor
       paint_hover_popup(canvas, buf, text_origin_x, w, h)
     end
 
+    private def paint_editor_wrapped(canvas : G::Recorder, buf : CodeBuffer, w : Float32, h : Float32) : Nil
+      layout = ensure_wrap_layout(buf)
+      total_vis = layout.segments.size
+      return if total_vis == 0
+
+      first_vis = {((@scroll_y - @text_pad_y) / @line_height).floor.to_i, 0}.max
+      visible_count = (h / @line_height).ceil.to_i + 2
+      last_vis = {first_vis + visible_count, total_vis - 1}.min
+
+      first_logical = layout.segments[first_vis].row
+      last_logical = layout.segments[last_vis].row
+
+      cursor_row, _ = buf.cursor_line_col
+      focused = @editor_surface[U::Interactive].state.focused?
+      sel = buf.selection
+      bracket_pair = focused ? buf.matching_bracket : nil
+      text_origin_x = @gutter_width + @text_pad_x
+      cols = layout.key[2]
+
+      # 1. Active line and debugger execution line highlights
+      (first_vis..last_vis).each do |vis_idx|
+        seg = layout.segments[vis_idx]
+        ly = @text_pad_y + vis_idx * @line_height - @scroll_y
+        if seg.row == cursor_row
+          fill_rect(canvas, @gutter_width, ly, {w - @gutter_width, 0_f32}.max, @line_height, @theme.active_line)
+        end
+        if (exec = @execution_line) && seg.row == exec
+          fill_rect(canvas, @gutter_width, ly, {w - @gutter_width, 0_f32}.max, @line_height, @theme.execution_line)
+        end
+      end
+
+      # 2. Query Tree-Sitter highlights once for visible logical lines (cached per buffer revision + range).
+      spans = cached_highlights(buf, first_logical, last_logical)
+      span_idx = 0
+
+      # 3. Draw selection, matching brackets, and wrapped highlighted code lines
+      (first_vis..last_vis).each do |vis_idx|
+        seg = layout.segments[vis_idx]
+        row = seg.row
+        ly = @text_pad_y + vis_idx * @line_height - @scroll_y
+        sb = buf.line_start(row)
+        eb = buf.line_end(row)
+        seg_sb = sb + seg.start_rel
+        seg_eb = sb + seg.end_rel
+        line_str = buf.line_text(row)
+        is_last_seg = seg.seg_index == layout.row_count[row] - 1
+
+        # Selection highlight on this visual segment
+        if sel.begin < sel.end && sel.end > seg_sb && sel.begin <= seg_eb
+          sel_s = {sel.begin, seg_sb}.max
+          sel_e = {sel.end, seg_eb}.min
+          sx1 = text_origin_x + measure_text(slice_expanded(line_str, seg.start_rel, sel_s - sb))
+          sx2 = text_origin_x + measure_text(slice_expanded(line_str, seg.start_rel, sel_e - sb))
+          sx2 += @char_width * 0.55_f32 if is_last_seg && sel.end > eb
+          if sx2 > sx1
+            clamped_x1 = {sx1, @gutter_width}.max
+            fill_rect(canvas, clamped_x1, ly, {sx2 - clamped_x1, 0_f32}.max, @line_height, @theme.selection)
+          end
+        end
+
+        # Matching bracket highlights on this visual segment
+        if bp = bracket_pair
+          bp.each do |bpos|
+            if bpos >= seg_sb && bpos < seg_eb
+              bx = text_origin_x + measure_text(slice_expanded(line_str, seg.start_rel, bpos - sb))
+              if bx + @char_width > @gutter_width
+                fill_rect(canvas, bx, ly + 1_f32, @char_width, @line_height - 2_f32, @theme.matching_bracket)
+              end
+            end
+          end
+        end
+
+        # Collect highlight spans intersecting this visual segment
+        while span_idx < spans.size && spans[span_idx].end_byte <= sb
+          span_idx += 1
+        end
+        seg_spans = [] of TreeSitter::HighlightSpan
+        si = span_idx
+        while si < spans.size && spans[si].start_byte < seg_eb
+          seg_spans << spans[si] if spans[si].end_byte > seg_sb
+          si += 1
+        end
+
+        if seg.end_rel > seg.start_rel
+          cached = render_wrap_segment_cached(row, seg.seg_index, cols, line_str, sb, seg.start_rel, seg.end_rel, seg_spans)
+          canvas.save do
+            canvas.translate(text_origin_x, ly)
+            canvas.draw(cached.drawing)
+          end
+        end
+      end
+
+      # 3b. Diagnostic underlines (wrapped across segments)
+      if @diagnostics_enabled && @show_diagnostic_squiggles
+        @diagnostics.each do |diag|
+          next if diag.line > last_logical
+          last_row = buf.point_for_byte({diag.end_byte, diag.start_byte}.max).row
+          next if last_row < first_logical
+          (diag.line..last_row).each do |row|
+            next unless first_logical <= row <= last_logical
+            sb = buf.line_start(row)
+            eb = buf.line_end(row)
+            from = diag.start_byte.clamp(sb, eb)
+            to = diag.end_byte.clamp(sb, eb)
+            line_str = buf.line_text(row)
+            first_row_vis = layout.row_first[row]
+            layout.row_count[row].times do |si|
+              vis_idx = first_row_vis + si
+              next unless first_vis <= vis_idx <= last_vis
+              seg = layout.segments[vis_idx]
+              seg_sb = sb + seg.start_rel
+              seg_eb = sb + seg.end_rel
+              if to > from
+                next if to <= seg_sb || from >= seg_eb
+                s_from = {from, seg_sb}.max
+                s_to = {to, seg_eb}.min
+                x1 = text_origin_x + measure_text(slice_expanded(line_str, seg.start_rel, s_from - sb))
+                x2 = text_origin_x + measure_text(slice_expanded(line_str, seg.start_rel, s_to - sb))
+              else
+                next unless from >= seg_sb && (from < seg_eb || si == layout.row_count[row] - 1)
+                x1 = text_origin_x + measure_text(slice_expanded(line_str, seg.start_rel, from - sb))
+                x2 = x1 + @char_width
+              end
+              paint_squiggle_span(canvas, x1, x2, @text_pad_y + (vis_idx + 1) * @line_height - @scroll_y - 3_f32, diag.severity)
+            end
+          end
+        end
+      end
+
+      # 4. Caret bar
+      caret_vis, caret_rel_x = visual_pos_for_byte(buf, cursor_row, buf.cursor)
+      caret_x = text_origin_x + caret_rel_x
+      caret_y = @text_pad_y + caret_vis * @line_height - @scroll_y
+      if focused && caret_x >= @gutter_width - 1_f32 && caret_y + @line_height >= 0_f32 && caret_y <= h
+        fill_rect(canvas, caret_x, caret_y + 1_f32, 2_f32, @line_height - 2_f32, @theme.caret)
+      end
+
+      # 5. Gutter background, border, and right-aligned line numbers on first segment only
+      fill_rect(canvas, 0_f32, 0_f32, @gutter_width, h, @theme.gutter_background)
+      fill_rect(canvas, @gutter_width - 1_f32, 0_f32, 1_f32, h, @theme.gutter_border)
+      (first_vis..last_vis).each do |vis_idx|
+        seg = layout.segments[vis_idx]
+        ly = @text_pad_y + vis_idx * @line_height - @scroll_y
+        if seg.row == cursor_row
+          fill_rect(canvas, 0_f32, ly, @gutter_width - 1_f32, @line_height, @theme.active_line)
+        end
+        next unless seg.seg_index == 0
+        drawing, num_w = gutter_entry(seg.row + 1, seg.row == cursor_row)
+        gx = @gutter_width - @gutter_pad_x - num_w
+        canvas.save do
+          canvas.translate(gx, ly)
+          canvas.draw(drawing)
+        end
+      end
+
+      # 5b. Breakpoint, diagnostic, and execution markers on first visual segment of each row
+      paint_gutter_markers_wrapped(canvas, buf, layout, first_vis, last_vis, first_logical, last_logical)
+
+      # 6. Scrollbar thumb (vertical)
+      total_h = @text_pad_y * 2 + total_vis * @line_height + @line_height * 3
+      if total_h > h && h > 24_f32
+        thumb_h = {(h / total_h) * h, 28_f32}.max
+        max_scroll = {total_h - h, 1_f32}.max
+        thumb_y = (@scroll_y / max_scroll) * (h - thumb_h)
+        fill_rect(canvas, w - 8_f32, thumb_y, 6_f32, thumb_h, @theme.scrollbar_thumb)
+      end
+
+      # 7. Autocomplete popup anchored to caret
+      if focused && completion_open?
+        paint_completion_popup(canvas, caret_x, caret_y, w, h)
+      else
+        @popup_rect = nil
+      end
+
+      # 8. Hover popup
+      paint_hover_popup(canvas, buf, text_origin_x, w, h)
+    end
+
+    private def render_wrap_segment_cached(row : Int32, seg_index : Int32, cols : Int32, line_str : String,
+                                           sb : Int32, start_rel : Int32, end_rel : Int32,
+                                           spans : Array(TreeSitter::HighlightSpan)) : CachedLine
+      seg_text = line_str.byte_slice(start_rel, end_rel - start_rel)
+      seg_sb = sb + start_rel
+      seg_eb = sb + end_rel
+      h = 14695981039346656037_u64
+      spans.each do |s|
+        cs = {s.start_byte, seg_sb}.max
+        ce = {s.end_byte, seg_eb}.min
+        next if ce <= cs
+        h = (h ^ (cs - seg_sb).to_u64) &* 1099511628211_u64
+        h = (h ^ (ce - seg_sb).to_u64) &* 1099511628211_u64
+        h = (h ^ s.capture.hash.to_u64) &* 1099511628211_u64
+      end
+
+      cache_key = {row, seg_index, cols}
+      if cached = @wrap_line_cache[cache_key]?
+        return cached if cached.text == seg_text && cached.spans_hash == h
+      end
+      @wrap_line_cache.clear if @wrap_line_cache.size > 512
+
+      x = 0_f32
+      drawing = G::Drawing.record do |rec|
+        pos = seg_sb
+        spans.each do |s|
+          cs = {s.start_byte, pos}.max
+          ce = {s.end_byte, seg_eb}.min
+          next if ce <= cs
+          if cs > pos
+            seg = slice_expanded(line_str, pos - sb, cs - sb)
+            x = draw_segment(rec, seg, x, @theme.foreground)
+          end
+          seg = slice_expanded(line_str, cs - sb, ce - sb)
+          x = draw_segment(rec, seg, x, @theme.color_for(s.capture))
+          pos = ce
+        end
+        if pos < seg_eb
+          seg = slice_expanded(line_str, pos - sb, seg_eb - sb)
+          x = draw_segment(rec, seg, x, @theme.foreground)
+        end
+      end
+      entry = CachedLine.new(seg_text, h, drawing, x)
+      @wrap_line_cache[cache_key] = entry
+      entry
+    end
+
+    private def paint_squiggle_span(canvas : G::Recorder, x1 : Float32, x2 : Float32, y : Float32, severity : LSP::Severity) : Nil
+      x1 = {x1, @gutter_width}.max
+      return if x2 <= x1
+      color = @theme.diagnostic_color(severity)
+      step = 3_f32
+      x = x1
+      up = false
+      while x < x2
+        seg = {step, x2 - x}.min
+        fill_rect(canvas, x, up ? y : y + 1_f32, seg, 1.5_f32, color)
+        x += step
+        up = !up
+      end
+    end
+
+    private def paint_gutter_markers_wrapped(canvas : G::Recorder, buf : CodeBuffer, layout : WrapLayout,
+                                             first_vis : Int32, last_vis : Int32,
+                                             first_logical : Int32, last_logical : Int32) : Nil
+      worst = {} of Int32 => LSP::Severity
+      if @diagnostics_enabled && @show_diagnostic_markers
+        @diagnostics.each do |diag|
+          next unless first_logical <= diag.line <= last_logical
+          current = worst[diag.line]?
+          worst[diag.line] = diag.severity if current.nil? || diag.severity.value < current.value
+        end
+      end
+      bp_lines = buf.path.try { |path| @breakpoints.try(&.lines(path)) } || [] of Int32
+      radius = {@line_height * 0.26_f32, 5_f32}.min
+      cx = @marker_width * 0.5_f32 + 1_f32
+      (first_vis..last_vis).each do |vis_idx|
+        seg = layout.segments[vis_idx]
+        next unless seg.seg_index == 0
+        row = seg.row
+        cy = @text_pad_y + vis_idx * @line_height - @scroll_y + @line_height * 0.5_f32
+        if bp_lines.includes?(row + 1)
+          canvas.fill(Garnet::Vector::Path.circle(cx, cy, radius), @theme.breakpoint)
+        elsif severity = worst[row]?
+          fill_rect(canvas, cx - 1.5_f32, cy - radius, 3_f32, radius * 2_f32, @theme.diagnostic_color(severity))
+        end
+        if row == @execution_line
+          arrow = Garnet::Vector::Path.build do |path|
+            path.move_to(cx - radius, cy - radius)
+            path.line_to(cx + radius + 1_f32, cy)
+            path.line_to(cx - radius, cy + radius)
+            path.close
+          end
+          canvas.fill(arrow, @theme.execution_marker)
+        end
+      end
+    end
+
     private def paint_diagnostic_underlines(canvas : G::Recorder, buf : CodeBuffer, first_line : Int32,
                                             last_line : Int32, text_origin_x : Float32) : Nil
       @diagnostics.each do |diag|
@@ -924,28 +1479,18 @@ module Garnet::CodeEditor
       to = diag.end_byte.clamp(sb, eb)
       x1 = text_origin_x + x_for_byte(buf, row, from)
       x2 = to > from ? text_origin_x + x_for_byte(buf, row, to) : x1 + @char_width
-      x1 = {x1, @gutter_width}.max
-      return if x2 <= x1
       y = @text_pad_y + (row + 1) * @line_height - @scroll_y - 3_f32
-      color = @theme.diagnostic_color(diag.severity)
-      # A two-step zigzag reads as the familiar squiggle at small sizes.
-      step = 3_f32
-      x = x1
-      up = false
-      while x < x2
-        seg = {step, x2 - x}.min
-        fill_rect(canvas, x, up ? y : y + 1_f32, seg, 1.5_f32, color)
-        x += step
-        up = !up
-      end
+      paint_squiggle_span(canvas, x1, x2, y, diag.severity)
     end
 
     private def paint_gutter_markers(canvas : G::Recorder, buf : CodeBuffer, first_line : Int32, last_line : Int32) : Nil
       worst = {} of Int32 => LSP::Severity
-      @diagnostics.each do |diag|
-        next unless first_line <= diag.line <= last_line
-        current = worst[diag.line]?
-        worst[diag.line] = diag.severity if current.nil? || diag.severity.value < current.value
+      if @diagnostics_enabled && @show_diagnostic_markers
+        @diagnostics.each do |diag|
+          next unless first_line <= diag.line <= last_line
+          current = worst[diag.line]?
+          worst[diag.line] = diag.severity if current.nil? || diag.severity.value < current.value
+        end
       end
       bp_lines = buf.path.try { |path| @breakpoints.try(&.lines(path)) } || [] of Int32
       radius = {@line_height * 0.26_f32, 5_f32}.min
@@ -969,43 +1514,285 @@ module Garnet::CodeEditor
       end
     end
 
+    private def cached_highlights(buf : CodeBuffer, first_line : Int32, last_line : Int32) : Array(TreeSitter::HighlightSpan)
+      key = {buf.object_id, buf.revision, first_line, last_line}
+      return @highlights_cache if @highlights_key == key
+      @highlights_key = key
+      @highlights_cache = buf.highlights_for_lines(first_line, last_line)
+    end
+
+    private record HoverDiagBlock, diag : EditorDiagnostic, badge : String, color : Garnet::Color,
+      badge_w : Float32, source : String?, source_w : Float32, lines : Array(String), height : Float32
+
+    private record HoverDocLine, text : String, code : Bool
+
     private def paint_hover_popup(canvas : G::Recorder, buf : CodeBuffer, text_origin_x : Float32,
                                   w : Float32, h : Float32) : Nil
-      lines = hover_lines
-      offset = @hover_byte
-      if lines.empty? || offset.nil?
+      offset = resting_hover_byte(Time.instant)
+      unless offset
         @hover_rect = nil
         return
       end
-      size = 12_f32
-      row_h = 18_f32
-      widths = lines.map { |line| line.empty? ? 0_f32 : measure_ui(line, size) }
-      popup_w = ({widths.max? || 0_f32, 120_f32}.max + 20_f32).clamp(120_f32, {w - @gutter_width - 8_f32, 120_f32}.max)
-      popup_h = lines.size * row_h + 12_f32
+      diags = if @diagnostics_enabled && @show_hover_diagnostics
+                diagnostics_at(offset)
+              else
+                [] of EditorDiagnostic
+              end
+      doc = @hover_text
+      if diags.empty? && doc.nil?
+        @hover_rect = nil
+        return
+      end
+
+      max_w = {w - @gutter_width - 16_f32, 220_f32}.max.clamp(220_f32, 480_f32)
+      pad_x = 12_f32
+      pad_y = 10_f32
+      body_size = 12_f32
+      body_row_h = 17_f32
+      badge_size = 10_f32
+      badge_h = 18_f32
+      source_size = 10.5_f32
+      diag_indent = 10_f32 # 3px severity accent bar + 7px gap
+      diag_text_max_w = {max_w - pad_x * 2 - diag_indent, 140_f32}.max
+      doc_text_max_w = {max_w - pad_x * 2, 140_f32}.max
+
+      # Measure and lay out diagnostic cards.
+      blocks = [] of HoverDiagBlock
+      content_w = 0_f32
+      diags.each do |diag|
+        badge = severity_badge_label(diag.severity)
+        color = @theme.diagnostic_color(diag.severity)
+        badge_w = measure_ui(badge, badge_size) + 12_f32
+        src = diag.source
+        src_w = src ? measure_ui(src, source_size) : 0_f32
+        header_w = diag_indent + badge_w + (src ? 10_f32 + src_w : 0_f32)
+        content_w = header_w if header_w > content_w
+
+        wrapped = wrap_hover_text(diag.message, diag_text_max_w, body_size, @ui_font, max_lines: 8)
+        wrapped.each do |wl|
+          lw = diag_indent + measure_ui(wl, body_size)
+          content_w = lw if lw > content_w
+        end
+        block_h = badge_h + 5_f32 + {wrapped.size, 1}.max * body_row_h
+        blocks << HoverDiagBlock.new(diag, badge, color, badge_w, src, src_w, wrapped, block_h)
+      end
+
+      # Measure and lay out optional LSP hover documentation.
+      doc_lines = [] of HoverDocLine
+      if raw_doc = doc
+        in_code = false
+        raw_doc.each_line do |raw_line|
+          stripped = raw_line.strip
+          if stripped.starts_with?("```")
+            in_code = !in_code
+            next
+          end
+          break if doc_lines.size >= 16
+          if stripped.empty?
+            doc_lines << HoverDocLine.new("", false) unless doc_lines.empty? || doc_lines.last.text.empty?
+            next
+          end
+          font_fam = in_code ? @font : @ui_font
+          fsize = in_code ? 11.5_f32 : body_size
+          wrap_hover_text(raw_line, doc_text_max_w - (in_code ? 12_f32 : 0_f32), fsize, font_fam, max_lines: 16 - doc_lines.size).each do |wl|
+            break if doc_lines.size >= 16
+            doc_lines << HoverDocLine.new(wl, in_code)
+            lw = measure_text_family(wl, fsize, font_fam) + (in_code ? 12_f32 : 0_f32)
+            content_w = lw if lw > content_w
+          end
+        end
+        while !doc_lines.empty? && doc_lines.last.text.empty?
+          doc_lines.pop
+        end
+      end
+
+      popup_w = (content_w + pad_x * 2).clamp(180_f32, max_w)
+      popup_h = pad_y * 2
+      blocks.each_with_index do |blk, idx|
+        popup_h += blk.height
+        popup_h += 13_f32 if idx + 1 < blocks.size
+      end
+      unless doc_lines.empty?
+        popup_h += 13_f32 unless blocks.empty?
+        doc_lines.each do |dl|
+          popup_h += dl.text.empty? ? 8_f32 : body_row_h
+        end
+      end
+
       row = buf.point_for_byte(offset).row
-      anchor_x = text_origin_x + x_for_byte(buf, row, offset)
-      line_top = @text_pad_y + row * @line_height - @scroll_y
-      px = anchor_x.clamp(@gutter_width + 4_f32, {w - popup_w - 6_f32, @gutter_width + 4_f32}.max)
-      py = line_top - popup_h - 4_f32
-      py = line_top + @line_height + 4_f32 if py < 4_f32
-      @hover_rect = PopupRect.new(px, py, popup_w, popup_h, row_h)
-      fill_rect(canvas, px - 1_f32, py - 1_f32, popup_w + 2_f32, popup_h + 2_f32, @theme.popup_border)
-      fill_rect(canvas, px, py, popup_w, popup_h, @theme.popup_background)
-      lines.each_with_index do |line, index|
-        next if line.empty?
-        run = shape_draw(line, size, line_severity_color(line), @ui_font)
+      vis_row, rel_x = visual_pos_for_byte(buf, row, offset)
+      anchor_x = text_origin_x + rel_x
+      line_top = @text_pad_y + vis_row * @line_height - @scroll_y
+      px = anchor_x.clamp(@gutter_width + 6_f32, {w - popup_w - 8_f32, @gutter_width + 6_f32}.max)
+      py = line_top - popup_h - 6_f32
+      py = line_top + @line_height + 6_f32 if py < 6_f32
+      if py + popup_h > h - 6_f32
+        py = {h - popup_h - 6_f32, 6_f32}.max
+      end
+      @hover_rect = PopupRect.new(px, py, popup_w, popup_h, body_row_h)
+
+      # Soft layered drop shadow + rounded elevated popover card.
+      shadow_outer = Garnet::Vector::Path.round_rect(px - 1_f32, py + 4_f32, popup_w + 2_f32, popup_h + 2_f32, 8_f32)
+      shadow_inner = Garnet::Vector::Path.round_rect(px, py + 2_f32, popup_w, popup_h + 1_f32, 7_f32)
+      canvas.fill(shadow_outer, Garnet::Color.new(0_f32, 0_f32, 0_f32, 0.24_f32))
+      canvas.fill(shadow_inner, Garnet::Color.new(0_f32, 0_f32, 0_f32, 0.22_f32))
+
+      card = Garnet::Vector::Path.round_rect(px, py, popup_w, popup_h, 7_f32)
+      canvas.fill(card, @theme.popup_background)
+      canvas.stroke(card, @theme.popup_border, Garnet::Vector::Stroke.new(width: 1.0))
+
+      cy = py + pad_y
+
+      # Diagnostic sections.
+      blocks.each_with_index do |blk, idx|
+        # Left severity accent strip.
+        accent = Garnet::Vector::Path.round_rect(px + pad_x, cy + 1_f32, 3_f32, blk.height - 2_f32, 1.5_f32)
+        canvas.fill(accent, blk.color)
+
+        bx = px + pad_x + diag_indent
+        # Severity badge pill.
+        pill = Garnet::Vector::Path.round_rect(bx, cy, blk.badge_w, badge_h, 4_f32)
+        canvas.fill(pill, blk.color.with_alpha(0.16_f32))
+        canvas.stroke(pill, blk.color.with_alpha(0.35_f32), Garnet::Vector::Stroke.new(width: 0.8))
+        badge_run = shape_draw(blk.badge, badge_size, blk.color, @ui_font)
         canvas.save do
-          canvas.translate(px + 10_f32, py + 6_f32 + index * row_h + 13_f32)
-          canvas.draw(run)
+          canvas.translate(bx + 6_f32, cy + 12.5_f32)
+          canvas.draw(badge_run)
+        end
+
+        # Muted source tag (right-aligned on the header row).
+        if src = blk.source
+          sx = {px + popup_w - pad_x - blk.source_w, bx + blk.badge_w + 8_f32}.max
+          src_run = shape_draw(src, source_size, @theme.gutter_active_foreground, @ui_font)
+          canvas.save do
+            canvas.translate(sx, cy + 12.5_f32)
+            canvas.draw(src_run)
+          end
+        end
+
+        # Cleanly wrapped message lines in high-contrast foreground text.
+        my = cy + badge_h + 5_f32
+        blk.lines.each do |line|
+          run = shape_draw(line, body_size, @theme.foreground, @ui_font)
+          canvas.save do
+            canvas.translate(bx, my + 12.5_f32)
+            canvas.draw(run)
+          end
+          my += body_row_h
+        end
+
+        cy += blk.height
+        if idx + 1 < blocks.size
+          fill_rect(canvas, px + pad_x, cy + 6_f32, popup_w - pad_x * 2, 1_f32, @theme.gutter_border)
+          cy += 13_f32
+        end
+      end
+
+      # Optional LSP hover documentation below diagnostics.
+      unless doc_lines.empty?
+        unless blocks.empty?
+          fill_rect(canvas, px + pad_x, cy + 6_f32, popup_w - pad_x * 2, 1_f32, @theme.gutter_border)
+          cy += 13_f32
+        end
+        doc_lines.each do |dl|
+          if dl.text.empty?
+            cy += 8_f32
+            next
+          end
+          if dl.code
+            code_bg = Garnet::Vector::Path.round_rect(px + pad_x, cy - 1_f32, popup_w - pad_x * 2, body_row_h, 3_f32)
+            canvas.fill(code_bg, @theme.gutter_background)
+            run = shape_draw(dl.text, 11.5_f32, @theme.foreground, @font)
+            canvas.save do
+              canvas.translate(px + pad_x + 6_f32, cy + 12_f32)
+              canvas.draw(run)
+            end
+          else
+            run = shape_draw(dl.text, body_size, @theme.foreground, @ui_font)
+            canvas.save do
+              canvas.translate(px + pad_x, cy + 12.5_f32)
+              canvas.draw(run)
+            end
+          end
+          cy += body_row_h
         end
       end
     end
 
-    private def line_severity_color(line : String) : Garnet::Color
-      LSP::Severity.each do |severity|
-        return @theme.diagnostic_color(severity) if line.starts_with?("#{severity}: ")
+    private def severity_badge_label(severity : LSP::Severity) : String
+      case severity
+      in .error?       then "ERROR"
+      in .warning?     then "WARN"
+      in .information? then "INFO"
+      in .hint?        then "HINT"
       end
-      @theme.foreground
+    end
+
+    private def measure_text_family(text : String, size : Float32, family : Garnet::Text::FontFamily) : Float32
+      return 0_f32 if text.empty?
+      family.font_for(text).shape(text, size).advance_x.to_f32
+    end
+
+    private def wrap_hover_text(text : String, max_w : Float32, size : Float32,
+                                family : Garnet::Text::FontFamily, *, max_lines : Int32 = 8) : Array(String)
+      lines = [] of String
+      text.each_line do |raw_para|
+        para = raw_para.rstrip
+        break if lines.size >= max_lines
+        if para.empty?
+          next
+        end
+        if measure_text_family(para, size, family) <= max_w
+          lines << para
+          next
+        end
+        current = ""
+        para.split(' ').each do |word|
+          break if lines.size >= max_lines
+          candidate = current.empty? ? word : "#{current} #{word}"
+          if measure_text_family(candidate, size, family) <= max_w
+            current = candidate
+          elsif current.empty?
+            # Single token wider than max_w: truncate cleanly with ellipsis.
+            lines << truncate_to_width(word, max_w, size, family)
+          else
+            lines << current
+            current = word
+          end
+        end
+        if !current.empty? && lines.size < max_lines
+          lines << (measure_text_family(current, size, family) <= max_w ? current : truncate_to_width(current, max_w, size, family))
+        end
+      end
+      lines
+    end
+
+    private def truncate_to_width(text : String, max_w : Float32, size : Float32, family : Garnet::Text::FontFamily) : String
+      return text if text.empty? || measure_text_family(text, size, family) <= max_w
+      chars = text.chars
+      lo = 0
+      hi = chars.size
+      while lo < hi
+        mid = (lo + hi + 1) // 2
+        candidate = "#{text[0, mid]}…"
+        if measure_text_family(candidate, size, family) <= max_w
+          lo = mid
+        else
+          hi = mid - 1
+        end
+      end
+      lo > 0 ? "#{text[0, lo]}…" : "…"
+    end
+
+    private def completion_popup_width(items : Array(CompletionItem), viewport_w : Float32) : Float32
+      needed = 270_f32
+      items.each do |item|
+        label_w = @font.font_for(item.label).shape(item.label, 12.5_f32).advance_x.to_f32
+        det_w = item.detail.empty? ? 0_f32 : measure_ui(item.detail, 11_f32) + 16_f32
+        row_w = 56_f32 + label_w + det_w + 12_f32
+        needed = row_w if row_w > needed
+      end
+      needed.clamp(270_f32, {viewport_w - @gutter_width - 16_f32, 270_f32}.max).clamp(270_f32, 420_f32)
     end
 
     private def measure_ui(text : String, size : Float32) : Float32
@@ -1016,7 +1803,7 @@ module Garnet::CodeEditor
       items = @completion_items
       return if items.empty?
       row_h = 22_f32
-      popup_w = 270_f32
+      popup_w = completion_popup_width(items, w)
       visible_rows = {items.size, 10}.min
       popup_h = visible_rows * row_h + 8_f32
 
@@ -1141,7 +1928,16 @@ module Garnet::CodeEditor
       G::Drawing.record { |r| r.draw(run.primitive(color)) }
     end
 
-    private def gutter_drawing(num : Int32, active : Bool) : G::Drawing
+    private def has_gutter_markers?(buf : CodeBuffer) : Bool
+      return true if @diagnostics_enabled && @show_diagnostic_markers && !@diagnostics.empty?
+      return true unless @execution_line.nil?
+      if (path = buf.path) && (store = @breakpoints)
+        return true unless store.lines(path).empty?
+      end
+      false
+    end
+
+    private def gutter_entry(num : Int32, active : Bool) : Tuple(G::Drawing, Float32)
       key = {num, active}
       if cached = @gutter_cache[key]?
         return cached
@@ -1155,8 +1951,9 @@ module Garnet::CodeEditor
         rec.translate(0_f32, @ascent + 2_f32)
         rec.draw(run.primitive(color))
       end
-      @gutter_cache[key] = drawing
-      drawing
+      entry = {drawing, run.advance_x.to_f32}
+      @gutter_cache[key] = entry
+      entry
     end
 
     private def fill_rect(canvas : G::Recorder, x : Float32, y : Float32, w : Float32, h : Float32, color : Garnet::Color) : Nil
@@ -1170,6 +1967,7 @@ module Garnet::CodeEditor
 
     # Problem counts plus the first diagnostic on the cursor's line.
     private def diagnostic_status(row : Int32) : String
+      return "" unless @diagnostics_enabled
       return "" if @diagnostics.empty?
       errors = @diagnostics.count(&.severity.error?)
       warnings = @diagnostics.count(&.severity.warning?)
@@ -1195,9 +1993,10 @@ module Garnet::CodeEditor
              end
       return if text == @status_text
       @status_text = text
-      @status_bar.children.to_a.each &.kill!
-      lbl = U::Widgets.label(U::Label.new(text, @ui_font, 11.5_f32, @theme.gutter_active_foreground))
-      @status_bar << lbl
+      @status_left.children.to_a.each &.kill!
+      lbl = U::Widgets.label(U::Label.new(text, @ui_font, 11.5_f32, @theme.gutter_active_foreground),
+        U::Style.new(layout: L::Style.new(grow: 1_f32, min_width: 0_f32, basis: 0_f32), clip: true))
+      @status_left << lbl
     end
   end
 end

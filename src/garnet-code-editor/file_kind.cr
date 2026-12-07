@@ -24,6 +24,7 @@ module Garnet::CodeEditor
     TEXT_EXTENSIONS = Set{
       ".cr", ".ecr", ".glsl", ".vert", ".frag", ".comp", ".geom", ".tesc", ".tese",
       ".metal", ".hlsl", ".wgsl", ".md", ".markdown", ".json", ".gltf",
+      ".material", ".scene", ".prefab", ".anim",
       ".yml", ".yaml", ".toml", ".xml", ".svg", ".plist",
       ".sh", ".bash", ".zsh", ".txt", ".csv", ".tsv", ".ini", ".cfg", ".conf",
       ".env", ".gitignore", ".atlas", ".c", ".h", ".cpp", ".hpp", ".m", ".mm",
@@ -44,27 +45,25 @@ module Garnet::CodeEditor
       return FileKind::Binary if BINARY_EXTENSIONS.includes?(ext)
       return FileKind::Text if TEXT_EXTENSIONS.includes?(ext)
 
-      # Sniff up to 4 KB for unknown or extensionless files on disk
-      if File.file?(path)
-        begin
-          File.open(path, "rb") do |io|
-            buf = Bytes.new(4096)
-            n = io.read(buf)
-            return FileKind::Text if n == 0
-            sample = buf[0, n]
-            return FileKind::Binary if sample.includes?(0_u8)
-            valid = String.new(sample).valid_encoding?
-            if !valid && n >= 4
-              valid = (1..3).any? { |trim| String.new(sample[0, n - trim]).valid_encoding? }
-            end
-            return valid ? FileKind::Text : FileKind::Binary
-          end
-        rescue
-          return FileKind::Binary
-        end
-      end
-
+      return sniff_file(path) if File.file?(path)
       FileKind::Text
+    end
+
+    private def self.sniff_file(path : String) : FileKind
+      File.open(path, "rb") do |io|
+        buf = Bytes.new(4096)
+        n = io.read(buf)
+        return FileKind::Text if n == 0
+        sample = buf[0, n]
+        return FileKind::Binary if sample.includes?(0_u8)
+        valid = String.new(sample).valid_encoding?
+        if !valid && n >= 4
+          valid = (1..3).any? { |trim| String.new(sample[0, n - trim]).valid_encoding? }
+        end
+        valid ? FileKind::Text : FileKind::Binary
+      end
+    rescue
+      FileKind::Binary
     end
   end
 end

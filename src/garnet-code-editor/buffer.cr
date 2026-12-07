@@ -3,8 +3,9 @@ module Garnet::CodeEditor
   # smart indentation, bracket matching, and incremental Tree-Sitter parsing.
   class CodeBuffer
     private record UndoEntry, text : String, anchor : Int32, cursor : Int32, timestamp : Time::Instant, coalescible : Bool
-    private HISTORY_LIMIT = 256
-    private COALESCE_WINDOW = 600.milliseconds
+    private HISTORY_LIMIT         = 256
+    private COALESCE_WINDOW       = 600.milliseconds
+    private JSON_ASSET_EXTENSIONS = Set{".material", ".scene", ".prefab", ".anim", ".data"}
 
     getter text : String
     getter path : String?
@@ -30,11 +31,19 @@ module Garnet::CodeEditor
       @language = if lid = language_id
                     registry[lid]?
                   elsif p = @path
-                    registry.for_path(p)
+                    resolve_language(p, registry)
                   else
                     nil
                   end
       setup_tree_sitter
+    end
+
+    private def resolve_language(path : String, registry : TreeSitter::LanguageRegistry) : TreeSitter::LanguageDefinition?
+      if lang = registry.for_path(path)
+        return lang
+      end
+      return registry["json"]? if JSON_ASSET_EXTENSIONS.includes?(File.extname(path).downcase)
+      nil
     end
 
     def self.open(path : String, registry : TreeSitter::LanguageRegistry = TreeSitter::LanguageRegistry.default) : CodeBuffer
@@ -60,6 +69,20 @@ module Garnet::CodeEditor
       else
         "untitled"
       end
+    end
+
+    def rebind_path(new_path : String,
+                    registry : TreeSitter::LanguageRegistry = TreeSitter::LanguageRegistry.default) : Nil
+      @path = new_path
+      new_lang = resolve_language(new_path, registry)
+      if new_lang.try(&.id) != @language.try(&.id)
+        @language = new_lang
+        @parser = nil
+        @highlighter = nil
+        @tree = nil
+        setup_tree_sitter
+      end
+      @revision &+= 1
     end
 
     def language_name : String

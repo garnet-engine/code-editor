@@ -30,10 +30,14 @@ module Garnet::CodeEditor
 
     getter language_bindings = [] of LanguageBinding
     getter debug_session : DAP::Session? = nil
+    getter linter : CodeLinter { CodeLinter.new(@editor.autocomplete.workspace_root) }
 
     @pending_saves = Set(String).new
     @diagnostics_key : Tuple(UInt64, UInt64, UInt64)? = nil
     @debug_key : Tuple(Int32, Int32)? = nil
+    @all_diagnostics_key : UInt64? = nil
+    @all_diagnostics_cache = {} of String => Array(LSP::Diagnostic)
+    @diagnostic_counts_cache = {0, 0}
 
     # Serves files with *extensions* through *client* (for example
     # crystalline for `.cr`). Open buffers are sent on the next `#poll`.
@@ -68,9 +72,88 @@ module Garnet::CodeEditor
       language_binding_for(path).try(&.client)
     end
 
-    # Diagnostics the server published for *path*.
+    # Combined revision across every attached LSP client, the linter, and
+    # diagnostic visibility settings.
+    def diagnostics_revision : UInt64
+      h = 14695981039346656037_u64
+      h = (h ^ (@editor.diagnostics_enabled? ? 1_u64 : 0_u64)) &* 1099511628211_u64
+      h = (h ^ linter.revision) &* 1099511628211_u64
+      h = (h ^ (linter.enabled? ? 1_u64 : 0_u64)) &* 1099511628211_u64
+      @language_bindings.each do |binding|
+        h = (h ^ binding.client.object_id) &* 1099511628211_u64
+        h = (h ^ binding.client.diagnostics_revision) &* 1099511628211_u64
+      end
+      h
+    end
+
+    # All diagnostics across the workspace (LSP + linter), keyed by expanded
+    # file path. Excludes external files outside the project root (such as
+    # Crystal stdlib, `lib/`, or `.garnet/`).
+    def all_diagnostics : Hash(String, Array(LSP::Diagnostic))
+      rev = diagnostics_revision
+      return @all_diagnostics_cache if @all_diagnostics_key == rev
+      @all_diagnostics_key = rev
+      root = @editor.autocomplete.workspace_root || linter.workspace_root
+      merged = {} of String => Array(LSP::Diagnostic)
+      @language_bindings.each do |binding|
+        client = binding.client
+        client.diagnostic_uris.each do |uri|
+          path = LSP.path_for(uri) || next
+          norm = File.expand_path(path)
+          next unless CodeLinter.in_project?(norm, root)
+          list = client.diagnostics(uri)
+          next if list.empty?
+          target = merged[norm] ||= [] of LSP::Diagnostic
+          target.concat(list)
+        end
+      end
+      if linter.enabled?
+        linter.diagnostics.each do |path, list|
+          next if list.empty?
+          norm = File.expand_path(path)
+          next unless CodeLinter.in_project?(norm, root)
+          target = merged[norm] ||= [] of LSP::Diagnostic
+          list.each do |diag|
+            dup = target.any? do |existing|
+              existing.range.start.line == diag.range.start.line &&
+                existing.message == diag.message
+            end
+            target << diag unless dup
+          end
+        end
+      end
+      errors = 0
+      warnings = 0
+      merged.each_value do |list|
+        list.sort_by! { |d| {d.severity.value, d.range.start.line, d.range.start.character} }
+        list.each do |d|
+          if d.severity.error?
+            errors += 1
+          elsif d.severity.warning?
+            warnings += 1
+          end
+        end
+      end
+      @all_diagnostics_cache = merged
+      @diagnostic_counts_cache = {errors, warnings}
+      @all_diagnostics_cache
+    end
+
+    # Workspace-wide `{errors, warnings}` counts from LSP and linter.
+    def diagnostic_counts : Tuple(Int32, Int32)
+      all_diagnostics
+      @diagnostic_counts_cache
+    end
+
+    # Diagnostics reported for *path* (LSP + linter).
     def diagnostics_for(path : String) : Array(LSP::Diagnostic)
-      language_client_for(path).try(&.diagnostics(LSP.uri_for(path))) || [] of LSP::Diagnostic
+      all_diagnostics[File.expand_path(path)]? || [] of LSP::Diagnostic
+    end
+
+    # Triggers a prioritized lint and Crystal type-check pass (active file first).
+    def run_linter : Nil
+      return unless linter.enabled?
+      linter.run_prioritized(active_buffer, buffers)
     end
 
     # Follows *session*: `#poll` polls it, opens the file where it stops and
@@ -97,16 +180,18 @@ module Garnet::CodeEditor
       self.debug_session = nil
     end
 
-    # Runs language and debugger work. Call once per frame.
+    # Runs language, linter, and debugger work. Call once per frame.
     def poll(now : Time::Instant = Time.instant) : Nil
       @language_bindings.each do |binding|
         binding.client.poll
         sync_documents(binding, now)
       end
+      linter.poll(buffers, active_buffer, @pending_saves, now)
       @pending_saves.clear
       apply_diagnostics
       service_editor_requests
       poll_debugger
+      sync_status_controls
     end
 
     # Queues `didSave` for *buffer* on the next `#poll`.
@@ -147,19 +232,20 @@ module Garnet::CodeEditor
 
     private def apply_diagnostics : Nil
       buf = active_buffer
-      binding = buf.try(&.path).try { |path| language_binding_for(path) }
+      path = buf.try(&.path)
+      binding = path.try { |p| language_binding_for(p) }
       @editor.remote_completion = binding.try(&.client.ready?) || false
-      unless buf && binding
+      unless buf && path
         @editor.diagnostics = [] of EditorDiagnostic unless @editor.diagnostics.empty?
         @diagnostics_key = nil
         return
       end
-      client = binding.client
-      key = {client.diagnostics_revision, buf.revision, buf.object_id}
+      rev = diagnostics_revision
+      key = {rev, buf.revision, buf.object_id}
       return if key == @diagnostics_key
       @diagnostics_key = key
-      encoding = client.position_encoding
-      @editor.diagnostics = client.diagnostics(LSP.uri_for(buf.path || "")).map do |diag|
+      encoding = binding.try(&.client.position_encoding) || LSP::PositionEncoding::Utf16
+      @editor.diagnostics = diagnostics_for(path).map do |diag|
         start = LSP::Positions.to_byte(buf, diag.range.start, encoding)
         finish = LSP::Positions.to_byte(buf, diag.range.finish, encoding)
         EditorDiagnostic.new(start, {finish, start}.max, buf.point_for_byte(start).row,
@@ -201,16 +287,28 @@ module Garnet::CodeEditor
       reveal(tab, LSP::Positions.to_byte(tab, location.range.start, encoding))
     end
 
-    # Opens *path* and moves the cursor to one-based *line*. Returns the
-    # buffer, or `nil` when the file cannot be opened as text.
-    def reveal_line(path : String, line : Int32) : CodeBuffer?
+    # Opens *path* and moves the cursor to one-based *line* and *column*.
+    # Returns the buffer, or `nil` when the file cannot be opened as text.
+    def reveal_line(path : String, line : Int32, column : Int32 = 1) : CodeBuffer?
       # Adapters report pseudo-paths (such as "/usr/lib/dyld`start") for
       # frames without source.
       return unless File.file?(path)
       tab = open_file(path)
       return unless tab.is_a?(CodeBuffer)
       row = (line - 1).clamp(0, tab.line_count - 1)
-      reveal(tab, tab.line_start(row))
+      sb = tab.line_start(row)
+      eb = tab.line_end(row)
+      offset = sb
+      target_col = {column - 1, 0}.max
+      if target_col > 0
+        col = 0
+        tab.line_text(row).each_char do |ch|
+          break if col >= target_col
+          offset += ch.bytesize
+          col += 1
+        end
+      end
+      reveal(tab, offset.clamp(sb, eb))
       tab
     end
 
