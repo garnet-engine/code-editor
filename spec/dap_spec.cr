@@ -107,6 +107,32 @@ describe Garnet::CodeEditor::DAP do
     FileUtils.rm_rf(dir) if dir
   end
 
+  it "makes disconnect the final request even when a stack reply is still in flight" do
+    dir, path = source_file("dap-disconnect")
+    adapter = FakePeers::DebugAdapter.new(path)
+    store = Garnet::CodeEditor::BreakpointStore.new
+    store.add(path, 7)
+    session = DAP::Session.new(adapter.connection, breakpoints: store)
+    session.attach(4242)
+    pump = -> { session.poll; nil }
+    FakePeers.wait_until(pump: pump) { session.stopped? }
+    session.endpoint.pending.values.map(&.command).should contain("stackTrace")
+
+    session.disconnect
+    session.state.disconnecting?.should be_true
+    session.disconnect
+    store.add(path, 9)
+    FakePeers.wait_until(pump: pump) { session.ended? && adapter.connection.ended? }
+    adapter.commands.count("disconnect").should eq(1)
+    adapter.commands.last.should eq("disconnect")
+    adapter.commands.should_not contain("scopes")
+    adapter.breakpoint_lines[path].should eq([7])
+    session.frames.should be_empty
+    session.failure.should be_nil
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
+
   it "ends the session when the adapter dies" do
     conn = Garnet::CodeEditor::RPC::Connection.spawn("sh", ["-c", "read line; exit 2"])
     session = DAP::Session.new(conn)

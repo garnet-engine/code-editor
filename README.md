@@ -88,6 +88,11 @@ pane.poll
   hover popup;
 - answers the editor's hover, definition and completion requests.
 
+The diagnostics panel shows project-relative paths on Windows and Unix.
+It excludes external sources and files under the project's `lib` and
+`.garnet` directories. Renaming or deleting a folder also updates its
+open tabs and file selection.
+
 Go to definition runs on mod+click (Cmd on macOS, Ctrl elsewhere, read from
 the click's own modifiers), or on `pane.editor.go_to_definition`, which the
 host binds to F12. Server completions merge into the local autocomplete popup.
@@ -130,7 +135,8 @@ panel.refresh # rebuilds only when the session's revision changed
   - `attach(pid)` and `launch(program, ...)`;
   - `resume`, `step_over`, `step_in`, `step_out` and `pause`;
   - `select_frame` and `variables(reference)`;
-  - `disconnect`;
+  - `disconnect` once per session. Keep polling until `ended?`. During
+    `Disconnecting`, late stack replies cannot trigger new requests.
   - pollable state: `state`, `stopped?`, `stop_count`, `stop_reason`,
     `frames`, `scopes`, `stopped_location`, `output` and `revision`.
 - `pane.detach_debugger` detaches and leaves the game running.

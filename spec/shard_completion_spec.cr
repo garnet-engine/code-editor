@@ -28,7 +28,7 @@ describe Garnet::CodeEditor::ShardDependencies do
         dependencies:
           my-custom-shard:
             github: acme/my-custom-shard
-      YAML
+        YAML
 
       engine = Garnet::CodeEditor::AutocompleteEngine.new(dir)
 
@@ -60,12 +60,12 @@ describe Garnet::CodeEditor::ShardDependencies do
     with_temp_project do |dir|
       shard_yml = File.join(dir, "shard.yml")
       File.write(shard_yml, <<-YAML)
-      # Keep this comment
-      name: demo
-      version: 0.1.0
-      crystalline:
-        main: desktop.cr
-      YAML
+        # Keep this comment
+        name: demo
+        version: 0.1.0
+        crystalline:
+          main: desktop.cr
+        YAML
 
       # Adds new `dependencies:` section when absent
       Garnet::CodeEditor::ShardDependencies.ensure_dependency(dir, "garnet-audio").should be_true
@@ -183,10 +183,23 @@ describe Garnet::CodeEditor::ShardDependencies do
       File.file?(geom_cr).should be_true
       pane.tabs.any? { |tab| tab.display_name == "geometry.cr" }.should be_true
 
-      # Delete folder and verify tabs under it close
-      nav.delete_entry(helpers_dir).should be_true
-      Dir.exists?(helpers_dir).should be_false
-      pane.tabs.should be_empty
+      # Renaming a folder also moves the selection and every open child.
+      nav.active_path = geom_cr
+      nav.begin_rename(helpers_dir)
+      nav.inline_field_text = "math"
+      nav.commit_inline.should be_true
+      renamed = File.join(dir, "math")
+      nav.active_path.should eq(File.join(renamed, "geometry.cr"))
+      pane.tabs.compact_map(&.path).sort!.should eq([File.join(renamed, "geometry.cr"), File.join(renamed, "math_copy.cr")])
+
+      # A similarly named sibling stays open when the folder is deleted.
+      sibling = File.join(dir, "math_extra.cr")
+      File.write(sibling, "puts 1")
+      pane.open_file(sibling)
+      nav.delete_entry(renamed).should be_true
+      Dir.exists?(renamed).should be_false
+      nav.active_path.should be_nil
+      pane.tabs.map(&.path).should eq([sibling])
     end
   end
 end

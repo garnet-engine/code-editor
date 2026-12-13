@@ -1522,7 +1522,7 @@ module Garnet::CodeEditor
     end
 
     private record HoverDiagBlock, diag : EditorDiagnostic, badge : String, color : Garnet::Color,
-      badge_w : Float32, source : String?, source_w : Float32, lines : Array(String), height : Float32
+      badge_w : Float32, source : String?, source_w : Float32, wrapped_lines : Array(String), height : Float32
 
     private record HoverDocLine, text : String, code : Bool
 
@@ -1672,7 +1672,7 @@ module Garnet::CodeEditor
 
         # Cleanly wrapped message lines in high-contrast foreground text.
         my = cy + badge_h + 5_f32
-        blk.lines.each do |line|
+        blk.wrapped_lines.each do |line|
           run = shape_draw(line, body_size, @theme.foreground, @ui_font)
           canvas.save do
             canvas.translate(bx, my + 12.5_f32)
