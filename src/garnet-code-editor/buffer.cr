@@ -579,6 +579,15 @@ module Garnet::CodeEditor
       nil
     end
 
+    # Replace the draft while retaining the selection at valid UTF-8 boundaries.
+    def replace_contents(content : String) : Nil
+      text = normalize_newlines(content)
+      return if @text == text
+      anchor, cursor = @anchor, @cursor
+      replace(0...@text.bytesize, text)
+      self.select(anchor, cursor)
+    end
+
     def replace(range : Range(Int32, Int32), replacement : String, *, coalescible : Bool = false) : Nil
       sb = range.begin.clamp(0, @text.bytesize)
       eb = range.end.clamp(sb, @text.bytesize)

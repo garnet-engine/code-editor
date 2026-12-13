@@ -545,3 +545,43 @@ describe Garnet::CodeEditor do
     FileUtils.rm_rf(dir) if dir && Dir.exists?(dir)
   end
 end
+
+describe Garnet::CodeEditor::CodePane do
+  it "applies an external replacement as one undo without saving or switching tabs" do
+    pane = Garnet::CodeEditor::CodePane.new(test_font_family)
+    draft = pane.open_buffer(Garnet::CodeEditor::CodeBuffer.new("wave\n"))
+    draft.set_cursor(0)
+    draft.insert("🌊 ")
+    draft.select(5, 9)
+    other = pane.open_buffer(Garnet::CodeEditor::CodeBuffer.new("other"))
+    original = draft.revision
+    pane.replace_contents(draft, original, "éclair\r\n").should be_true
+    draft.text.should eq("éclair\n")
+    draft.dirty?.should be_true
+    pane.active_buffer.should be(other)
+    draft.undo.should be_true
+    draft.text.should eq("🌊 wave\n")
+    draft.selected_text.should eq("wave")
+    draft.dirty?.should be_true
+    draft.redo.should be_true
+    draft.text.should eq("éclair\n")
+    pane.select_tab(0)
+    pane.replace_contents(draft, draft.revision, "same").should be_true
+    rev = draft.revision
+    pane.replace_contents(draft, rev, "same").should be_true
+    draft.revision.should eq(rev)
+  end
+
+  it "refuses stale, closed and reopened targets" do
+    pane = Garnet::CodeEditor::CodePane.new(test_font_family)
+    draft = pane.open_buffer(Garnet::CodeEditor::CodeBuffer.new("old", "pilot.cr"))
+    rev = draft.revision
+    draft.insert("new")
+    pane.replace_contents(draft, rev, "stale").should be_false
+    draft.text.should eq("newold")
+    pane.close_tab(0)
+    new_draft = pane.open_buffer(Garnet::CodeEditor::CodeBuffer.new("old", "pilot.cr"))
+    pane.replace_contents(draft, draft.revision, "lost").should be_false
+    new_draft.text.should eq("old")
+  end
+end
