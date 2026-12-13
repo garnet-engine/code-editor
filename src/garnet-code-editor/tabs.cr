@@ -184,11 +184,12 @@ module Garnet::CodeEditor
 
     def side_panel_open? : Bool
       sidebar = @right_sidebar
-      return false unless sidebar && !sidebar.dead?
+      return false if !sidebar || sidebar.dead?
       sidebar[U::Collapsed]?.nil?
     end
 
-    def set_side_panel_open(open : Bool) : Nil
+    # A saved layout can be restored without firing the user toggle callback.
+    def set_side_panel_open(open : Bool, *, notify : Bool = true) : Nil
       if sidebar = @right_sidebar
         unless sidebar.dead?
           if open
@@ -199,7 +200,7 @@ module Garnet::CodeEditor
         end
       end
       sync_right_sidebar_button
-      @on_side_panel_toggle.try &.call(open)
+      @on_side_panel_toggle.try(&.call(open)) if notify
       @status_controls_key = nil
       sync_status_controls
     end
@@ -224,7 +225,7 @@ module Garnet::CodeEditor
     def update_renamed_path(old_path : String, new_path : String) : Nil
       old_norm = File.expand_path(old_path)
       new_norm = File.expand_path(new_path)
-      prefix = "#{old_norm}#{File::SEPARATOR}"
+      prefix = File.join(old_norm, "")
       changed = false
       @tabs.each_with_index do |item, idx|
         item_path = item.path.try { |p| File.expand_path(p) } || next
@@ -232,8 +233,6 @@ module Garnet::CodeEditor
                     new_norm
                   elsif item_path.starts_with?(prefix)
                     new_norm + item_path[old_norm.size..]
-                  else
-                    nil
                   end
         next unless updated
         if item.is_a?(CodeBuffer)
@@ -253,7 +252,7 @@ module Garnet::CodeEditor
     # Closes any open tabs matching *deleted_path* (or inside it if a folder).
     def close_paths_under(deleted_path : String) : Nil
       norm = File.expand_path(deleted_path)
-      prefix = "#{norm}#{File::SEPARATOR}"
+      prefix = File.join(norm, "")
       idx = @tabs.size - 1
       while idx >= 0
         item_path = @tabs[idx].path.try { |p| File.expand_path(p) }
@@ -413,7 +412,11 @@ module Garnet::CodeEditor
       end
 
       tray = @editor.status_right
-      tray.children.to_a.each &.kill!
+      # A detached builder keeps dead children until its next update. Remove
+      # old controls now so the tree can be adopted immediately after restore.
+      tray.children.to_a.each do |control|
+        tray.world ? control.kill! : tray.delete(control)
+      end
 
       # 1. Word Wrap toggle
       wrap_on = @editor.word_wrap?
@@ -534,7 +537,7 @@ module Garnet::CodeEditor
 
     private def open_diagnostics_popover : Nil
       anchor = @diag_anchor
-      return unless anchor && !anchor.dead?
+      return if !anchor || anchor.dead?
       host = @overlay_root || @entity
       if (existing = @diag_popover) && !existing.dead?
         rebuild_diagnostics_popover
@@ -557,7 +560,7 @@ module Garnet::CodeEditor
 
     private def rebuild_diagnostics_popover : Nil
       body = @diag_popover_body
-      return unless body && !body.dead?
+      return if !body || body.dead?
       body.children.to_a.each &.kill!
 
       body << popover_toggle_row("Diagnostics", @editor.diagnostics_enabled?, "code-diag-opt:enabled") do

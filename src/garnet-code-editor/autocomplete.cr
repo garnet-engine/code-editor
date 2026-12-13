@@ -175,12 +175,12 @@ module Garnet::CodeEditor
     private def require_shard_context(buffer : CodeBuffer, cursor : Int32) : Tuple(Int32, String)?
       pt = buffer.point_for_byte(cursor)
       sb = buffer.line_start(pt.row)
-      return nil if cursor <= sb
+      return if cursor <= sb
       line_prefix = buffer.text.byte_slice(sb, cursor - sb)
       match = line_prefix.match(/\A\s*require\s+"([^"]*)\z/)
-      return nil unless match
+      return unless match
       prefix = match[1]
-      return nil if prefix.starts_with?('.') || prefix.starts_with?('/')
+      return if prefix.starts_with?('.') || prefix.starts_with?('/')
       {cursor - prefix.bytesize, prefix}
     end
 

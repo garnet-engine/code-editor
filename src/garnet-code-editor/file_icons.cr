@@ -320,7 +320,7 @@ module Garnet::CodeEditor
       if spec = for_compound_suffix(lower)
         return spec
       end
-      if lower.ends_with?(".json") && filename.includes?(File::SEPARATOR)
+      if lower.ends_with?(".json") && File.basename(filename) != filename
         atlas = filename[0, filename.size - 5] + ".atlas"
         return IconSpec.new(SPINE, COLOR_SPINE) if File.file?(atlas)
       end

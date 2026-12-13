@@ -88,6 +88,11 @@ pane.poll
   hover popup;
 - answers the editor's hover, definition and completion requests.
 
+The diagnostics panel shows project-relative paths on Windows and Unix.
+It excludes external sources and files under the project's `lib` and
+`.garnet` directories. Renaming or deleting a folder also updates its
+open tabs and file selection.
+
 Go to definition runs on mod+click (Cmd on macOS, Ctrl elsewhere, read from
 the click's own modifiers), or on `pane.editor.go_to_definition`, which the
 host binds to F12. Server completions merge into the local autocomplete popup.

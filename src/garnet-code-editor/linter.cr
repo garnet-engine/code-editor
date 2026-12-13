@@ -145,22 +145,24 @@ module Garnet::CodeEditor
       return true unless root
       norm_root = File.expand_path(root)
       norm_path = File.expand_path(path)
-      rel = relative_subpath(norm_path, norm_root)
+      rel = relative_subpath(Path[norm_path], Path[norm_root])
       if rel.nil? && File.exists?(norm_root) && File.exists?(norm_path)
         real_root = File.realpath(norm_root) rescue norm_root
         real_path = File.realpath(norm_path) rescue norm_path
-        rel = relative_subpath(real_path, real_root)
+        rel = relative_subpath(Path[real_path], Path[real_root])
       end
       return false unless rel
-      first = rel.split(File::SEPARATOR, 2).first?
+      first = rel.each_part.first?
       return false if first == "lib" || first == ".garnet"
       true
     end
 
-    private def self.relative_subpath(path : String, root : String) : String?
-      prefix = root.ends_with?(File::SEPARATOR) ? root : "#{root}#{File::SEPARATOR}"
-      return path[prefix.size..] if path.starts_with?(prefix)
-      nil
+    # `File::SEPARATOR` is '/' even when expanded paths use backslashes.
+    # Compare path components so siblings with the same prefix stay outside.
+    def self.relative_subpath(path : Path, root : Path) : Path?
+      relative = path.relative_to?(root) || return
+      return if {".", ".."}.includes?(relative.each_part.first?)
+      relative
     end
 
     # Triggers a fresh workspace-wide Ameba lint pass on a background fiber.
@@ -174,14 +176,12 @@ module Garnet::CodeEditor
       gen = (@generation &+= 1)
       @in_flight.add(1)
       ::spawn(name: "garnet-code-lint-workspace") do
-        begin
-          results = run_ameba(cmd, root, [root], nil)
-          push_completed(CompletedJob.new(JobKind::AmebaWorkspace, nil, results, gen))
-        rescue
-          push_completed(CompletedJob.new(JobKind::AmebaWorkspace, nil, {} of String => Array(LSP::Diagnostic), gen))
-        ensure
-          @in_flight.sub(1)
-        end
+        results = run_ameba(cmd, root, [root], nil)
+        push_completed(CompletedJob.new(JobKind::AmebaWorkspace, nil, results, gen))
+      rescue
+        push_completed(CompletedJob.new(JobKind::AmebaWorkspace, nil, {} of String => Array(LSP::Diagnostic), gen))
+      ensure
+        @in_flight.sub(1)
       end
     end
 
@@ -204,19 +204,17 @@ module Garnet::CodeEditor
       @in_flight.add(1)
       @active_ameba_in_flight.add(1)
       ::spawn(name: "garnet-code-lint-file") do
-        begin
-          results = if content = text
-                      lint_unsaved_crystal(cmd, root, norm, content)
-                    else
-                      run_ameba(cmd, root, [norm], norm)
-                    end
-          push_completed(CompletedJob.new(JobKind::AmebaFile, norm, results, gen))
-        rescue
-          push_completed(CompletedJob.new(JobKind::AmebaFile, norm, {} of String => Array(LSP::Diagnostic), gen))
-        ensure
-          @active_ameba_in_flight.sub(1)
-          @in_flight.sub(1)
-        end
+        results = if content = text
+                    lint_unsaved_crystal(cmd, root, norm, content)
+                  else
+                    run_ameba(cmd, root, [norm], norm)
+                  end
+        push_completed(CompletedJob.new(JobKind::AmebaFile, norm, results, gen))
+      rescue
+        push_completed(CompletedJob.new(JobKind::AmebaFile, norm, {} of String => Array(LSP::Diagnostic), gen))
+      ensure
+        @active_ameba_in_flight.sub(1)
+        @in_flight.sub(1)
       end
     end
 
@@ -251,17 +249,15 @@ module Garnet::CodeEditor
       @in_flight.add(1)
       @crystal_in_flight.add(1)
       ::spawn(name: "garnet-code-crystal-check") do
-        begin
-          results = run_crystal_check(cmd, root, target, flags, env, stdin_text, gen)
-          if results
-            push_completed(CompletedJob.new(JobKind::CrystalTypecheck, target, results, gen))
-          end
-        rescue
-          # Ignore transient process/cancellation failures; keep last good diagnostics if canceled.
-        ensure
-          @crystal_in_flight.sub(1)
-          @in_flight.sub(1)
+        results = run_crystal_check(cmd, root, target, flags, env, stdin_text, gen)
+        if results
+          push_completed(CompletedJob.new(JobKind::CrystalTypecheck, target, results, gen))
         end
+      rescue
+        # Ignore transient process/cancellation failures; keep last good diagnostics if canceled.
+      ensure
+        @crystal_in_flight.sub(1)
+        @in_flight.sub(1)
       end
     end
 
@@ -269,7 +265,7 @@ module Garnet::CodeEditor
     # semantic type-check first, queuing the workspace Ameba sweep after.
     def run_prioritized(active_buffer : CodeBuffer?, buffers : Array(CodeBuffer)) : Nil
       return unless @enabled
-      active_path = active_buffer.try(&.path).try { |p| File.expand_path(p) }
+      active_path = active_buffer.try(&.path).try { |file| File.expand_path(file) }
       if active_buffer && active_path && CodeLinter.in_project?(active_path, @workspace_root)
         lint_file(active_path, active_buffer.dirty? ? active_buffer.text : nil)
       end
@@ -286,97 +282,95 @@ module Garnet::CodeEditor
       drain_completed
       return unless @enabled
 
-      # 1. Lint any open JSON buffers in memory immediately (microsecond cost).
+      lint_json_buffers(buffers, now)
+      active_path = active_buffer.try(&.path).try { |file| File.expand_path(file) }
+      if active_buffer && active_path
+        switched = @last_active_path != active_path
+        @last_active_path = active_path
+        if File.extname(active_path).downcase == ".cr" && CodeLinter.in_project?(active_path, @workspace_root)
+          poll_crystal_buffer(active_buffer, active_path, buffers, now, saved_paths.includes?(active_path), switched)
+        end
+      end
+
+      # Start the initial check as soon as the project environment arrives.
+      typecheck_crystal(active_path, buffers) if @crystal_needs_initial_check && can_typecheck?
+      lint_other_saves(saved_paths, active_path, buffers)
+      lint_workspace if workspace_sweep_due?
+      open_paths = buffers.compact_map { |buf| buf.path.try { |file| File.expand_path(file) } }.to_set
+      @tracked.reject! { |file, _| !open_paths.includes?(file) }
+    end
+
+    private def lint_json_buffers(buffers : Array(CodeBuffer), now : Time::Instant) : Nil
       buffers.each do |buf|
         path = buf.path || next
         norm = File.expand_path(path)
         next unless File.extname(norm).downcase == ".json"
         next unless CodeLinter.in_project?(norm, @workspace_root)
-        entry = @tracked[norm]?
-        if entry.nil? || entry[0] != buf.revision
-          @tracked[norm] = {buf.revision, now, true, true}
-          set_json_diagnostics(norm, CodeLinter.lint_json(buf.text))
+        next if @tracked[norm]?.try(&.[0]) == buf.revision
+        @tracked[norm] = {buf.revision, now, true, true}
+        set_json_diagnostics(norm, CodeLinter.lint_json(buf.text))
+      end
+    end
+
+    private def poll_crystal_buffer(buf : CodeBuffer, norm : String, buffers : Array(CodeBuffer),
+                                    now : Time::Instant, saved : Bool, switched : Bool) : Nil
+      entry = @tracked[norm]?
+      return check_new_buffer(buf, norm, buffers, now) unless entry
+
+      rev, changed_at, ameba_done, crystal_done = entry
+      if saved
+        @tracked[norm] = {buf.revision, now, true, true}
+        lint_file(norm, buf.dirty? ? buf.text : nil)
+        typecheck_crystal(norm, buffers) if can_typecheck?
+      elsif rev != buf.revision
+        @tracked[norm] = {buf.revision, now, false, false}
+      else
+        elapsed = now - changed_at
+        if !ameba_done && elapsed >= LINT_DELAY
+          ameba_done = true
+          lint_file(norm, buf.dirty? ? buf.text : nil)
         end
-      end
-
-      # 2. Prioritize the currently active buffer before workspace-wide sweeps.
-      active_norm : String? = nil
-      if buf = active_buffer
-        if path = buf.path
-          norm = File.expand_path(path)
-          active_norm = norm
-          if File.extname(norm).downcase == ".cr" && CodeLinter.in_project?(norm, @workspace_root)
-            switched = @last_active_path != norm
-            @last_active_path = norm
-            saved = saved_paths.includes?(norm)
-            entry = @tracked[norm]?
-            if entry.nil?
-              # Brand new active .cr file: lint it immediately (Priority 1) before workspace sweep.
-              lint_file(norm, buf.dirty? ? buf.text : nil)
-              direct = direct_typecheck_file?(norm)
-              should_tc = @crystal_needs_initial_check || (direct && @crystal_checked_target != norm)
-              if should_tc && can_typecheck?
-                typecheck_crystal(norm, buffers)
-                @tracked[norm] = {buf.revision, now, true, true}
-              else
-                @tracked[norm] = {buf.revision, now, true, !direct}
-              end
-            else
-              rev, changed_at, ameba_done, crystal_done = entry
-              if saved
-                @tracked[norm] = {buf.revision, now, true, true}
-                lint_file(norm, buf.dirty? ? buf.text : nil)
-                typecheck_crystal(norm, buffers) if can_typecheck?
-              elsif rev != buf.revision
-                @tracked[norm] = {buf.revision, now, false, false}
-              else
-                if !ameba_done && now - changed_at >= LINT_DELAY
-                  ameba_done = true
-                  @tracked[norm] = {buf.revision, changed_at, ameba_done, crystal_done}
-                  lint_file(norm, buf.dirty? ? buf.text : nil)
-                end
-                if !crystal_done && direct_typecheck_file?(norm) && can_typecheck? && now - changed_at >= TYPECHECK_DELAY
-                  crystal_done = true
-                  @tracked[norm] = {buf.revision, changed_at, ameba_done, crystal_done}
-                  typecheck_crystal(norm, buffers)
-                elsif switched && can_typecheck? && (@crystal_needs_initial_check || (direct_typecheck_file?(norm) && @crystal_checked_target != norm))
-                  typecheck_crystal(norm, buffers)
-                  @tracked[norm] = {buf.revision, changed_at, ameba_done, true}
-                end
-              end
-            end
-          else
-            @last_active_path = norm
-          end
+        if typecheck_due?(norm, elapsed, crystal_done, switched)
+          typecheck_crystal(norm, buffers)
+          crystal_done = true
         end
+        @tracked[norm] = {rev, changed_at, ameba_done, crystal_done}
       end
+    end
 
-      # 3. Trigger initial Crystal type-check once `garnet env` arrives.
-      if @crystal_needs_initial_check && can_typecheck?
-        typecheck_crystal(active_norm, buffers)
-      end
+    private def check_new_buffer(buf : CodeBuffer, norm : String, buffers : Array(CodeBuffer), now : Time::Instant) : Nil
+      lint_file(norm, buf.dirty? ? buf.text : nil)
+      direct = direct_typecheck_file?(norm)
+      check = needs_typecheck?(norm, direct) && can_typecheck?
+      typecheck_crystal(norm, buffers) if check
+      @tracked[norm] = {buf.revision, now, true, check || !direct}
+    end
 
-      # 4. Also lint & typecheck any other saved files immediately.
+    private def needs_typecheck?(path : String, direct : Bool) : Bool
+      @crystal_needs_initial_check || (direct && @crystal_checked_target != path)
+    end
+
+    private def typecheck_due?(path : String, elapsed : Time::Span, done : Bool, switched : Bool) : Bool
+      return false if !switched && (done || elapsed < TYPECHECK_DELAY)
+      direct = direct_typecheck_file?(path)
+      due = !done && direct && elapsed >= TYPECHECK_DELAY
+      (due || (switched && needs_typecheck?(path, direct))) && can_typecheck?
+    end
+
+    private def lint_other_saves(paths : Set(String), active_path : String?, buffers : Array(CodeBuffer)) : Nil
       saved_cr = false
-      saved_paths.each do |saved_path|
-        next if active_norm == saved_path
+      paths.each do |saved_path|
+        next if active_path == saved_path
         next unless CodeLinter.in_project?(saved_path, @workspace_root)
         lint_file(saved_path, nil)
         saved_cr = true if File.extname(saved_path).downcase == ".cr"
       end
-      if saved_cr && can_typecheck?
-        typecheck_crystal(active_norm, buffers)
-      end
+      typecheck_crystal(active_path, buffers) if saved_cr && can_typecheck?
+    end
 
-      # 5. Defer lower-priority workspace Ameba sweep until active-file Ameba finishes.
-      if (!@workspace_swept || @workspace_sweep_queued) && @workspace_root && @ameba_command && @active_ameba_in_flight.get == 0
-        lint_workspace
-      end
-
-      # Prune tracked entries for closed files.
-      open_paths = Set(String).new
-      buffers.each { |b| b.path.try { |p| open_paths << File.expand_path(p) } }
-      @tracked.reject! { |k, _| !open_paths.includes?(k) }
+    private def workspace_sweep_due? : Bool
+      (!@workspace_swept || @workspace_sweep_queued) && !@workspace_root.nil? &&
+        !@ameba_command.nil? && @active_ameba_in_flight.get == 0
     end
 
     # Terminates any active Crystal compiler child process (e.g. on shutdown).
@@ -386,8 +380,8 @@ module Garnet::CodeEditor
         @active_crystal_process = nil
         p
       end
-      proc.try do |p|
-        p.terminate unless p.terminated?
+      proc.try do |child|
+        child.terminate unless child.terminated?
       rescue
         nil
       end
@@ -422,25 +416,29 @@ module Garnet::CodeEditor
         path = File.expand_path(raw_file, root)
         next unless in_project?(path, root)
         message = item["message"]?.try(&.as_s?) || next
-        line = {(item["line"]?.try(&.as_i?) || 1) - 1, 0}.max
-        col = {(item["column"]?.try(&.as_i?) || 1) - 1, 0}.max
-        size = item["size"]?.try(&.as_i?) || 1
-        span = size > 0 ? size : 1
-        start_pos = LSP::Position.new(line, col)
-        end_pos = LSP::Position.new(line, col + span)
-        diag = LSP::Diagnostic.new(
-          LSP::TextRange.new(start_pos, end_pos),
-          LSP::Severity::Error,
-          message,
-          source: "crystal"
-        )
         list = result[path] ||= [] of LSP::Diagnostic
-        dup = list.any? { |e| e.range.start.line == line && e.range.start.character == col && e.message == message }
-        list << diag unless dup
+        append_crystal_diagnostic(list, item, message)
       end
       result
     rescue JSON::ParseException
       result || {} of String => Array(LSP::Diagnostic)
+    end
+
+    private def self.append_crystal_diagnostic(list : Array(LSP::Diagnostic), item : JSON::Any, message : String) : Nil
+      line = {(item["line"]?.try(&.as_i?) || 1) - 1, 0}.max
+      col = {(item["column"]?.try(&.as_i?) || 1) - 1, 0}.max
+      size = item["size"]?.try(&.as_i?) || 1
+      span = size > 0 ? size : 1
+      start_pos = LSP::Position.new(line, col)
+      end_pos = LSP::Position.new(line, col + span)
+      diag = LSP::Diagnostic.new(
+        LSP::TextRange.new(start_pos, end_pos),
+        LSP::Severity::Error,
+        message,
+        source: "crystal"
+      )
+      dup = list.any? { |other| other.range.start == start_pos && other.message == message }
+      list << diag unless dup
     end
 
     # Parses `ameba --format json` output into path-keyed `LSP::Diagnostic` lists.
@@ -458,33 +456,35 @@ module Garnet::CodeEditor
         path = override_path || File.expand_path(raw_path, root)
         next unless in_project?(path, root)
         issues = source["issues"]?.try(&.as_a?) || [] of JSON::Any
-        diags = issues.compact_map do |issue|
-          message = issue["message"]?.try(&.as_s?) || next
-          rule = issue["rule_name"]?.try(&.as_s?)
-          sev = case issue["severity"]?.try(&.as_s?)
-                when "Error"      then LSP::Severity::Error
-                when "Warning"    then LSP::Severity::Warning
-                when "Convention" then LSP::Severity::Information
-                else                   LSP::Severity::Warning
-                end
-          loc = issue["location"]?
-          start_line = (loc.try(&.[]?("line").try(&.as_i?)) || 1) - 1
-          start_col = (loc.try(&.[]?("column").try(&.as_i?)) || 1) - 1
-          end_loc = issue["end_location"]?
-          end_line = (end_loc.try(&.[]?("line").try(&.as_i?)) || (start_line + 1)) - 1
-          end_col_raw = end_loc.try(&.[]?("column").try(&.as_i?))
-          # Ameba's end column is inclusive; LSP's end column is exclusive.
-          end_col = end_col_raw ? end_col_raw : start_col + 1
-          start_pos = LSP::Position.new({start_line, 0}.max, {start_col, 0}.max)
-          end_pos = LSP::Position.new({end_line, start_pos.line}.max, {end_col, start_pos.character + 1}.max)
-          full_msg = rule ? "#{message} (#{rule})" : message
-          LSP::Diagnostic.new(LSP::TextRange.new(start_pos, end_pos), sev, full_msg, source: "ameba", code: rule)
-        end
+        diags = issues.compact_map { |issue| ameba_diagnostic(issue) }
         result[path] = diags unless diags.empty?
       end
       result
     rescue JSON::ParseException
       result || {} of String => Array(LSP::Diagnostic)
+    end
+
+    private def self.ameba_diagnostic(issue : JSON::Any) : LSP::Diagnostic?
+      message = issue["message"]?.try(&.as_s?) || return
+      rule = issue["rule_name"]?.try(&.as_s?)
+      sev = case issue["severity"]?.try(&.as_s?)
+            when "Error"      then LSP::Severity::Error
+            when "Warning"    then LSP::Severity::Warning
+            when "Convention" then LSP::Severity::Information
+            else                   LSP::Severity::Warning
+            end
+      loc = issue["location"]?
+      start_line = (loc.try(&.[]?("line").try(&.as_i?)) || 1) - 1
+      start_col = (loc.try(&.[]?("column").try(&.as_i?)) || 1) - 1
+      end_loc = issue["end_location"]?
+      end_line = (end_loc.try(&.[]?("line").try(&.as_i?)) || (start_line + 1)) - 1
+      end_col_raw = end_loc.try(&.[]?("column").try(&.as_i?))
+      # Ameba's end column is inclusive; LSP's end column is exclusive.
+      end_col = end_col_raw ? end_col_raw : start_col + 1
+      start_pos = LSP::Position.new({start_line, 0}.max, {start_col, 0}.max)
+      end_pos = LSP::Position.new({end_line, start_pos.line}.max, {end_col, start_pos.character + 1}.max)
+      full_msg = rule ? "#{message} (#{rule})" : message
+      LSP::Diagnostic.new(LSP::TextRange.new(start_pos, end_pos), sev, full_msg, source: "ameba", code: rule)
     end
 
     private def can_typecheck? : Bool
@@ -601,20 +601,24 @@ module Garnet::CodeEditor
 
       @proc_lock.synchronize { @active_crystal_process = proc }
 
-      if text = stdin_text
-        if sw = stdin_w
-          ::spawn do
-            begin
-              sw.print(text)
-            rescue
-              nil
-            ensure
-              sw.close rescue nil
-            end
-          end
-        end
+      write_buffer(stdin_w, stdin_text) if stdin_w && stdin_text
+
+      status, out_str, err_str = read_compiler_output(proc, stdout_r, stderr_r)
+
+      @proc_lock.synchronize do
+        @active_crystal_process = nil if @active_crystal_process.same?(proc)
       end
 
+      # Discard stale/canceled runs.
+      return if gen != @crystal_generation
+      return {} of String => Array(LSP::Diagnostic) if status.success?
+
+      combined = err_str.presence || out_str
+      CodeLinter.parse_crystal_json(combined, root)
+    end
+
+    # Drain both streams concurrently so a large diagnostic cannot block the child.
+    private def read_compiler_output(proc : Process, stdout_r : IO, stderr_r : IO)
       out_ch = Channel(String).new(1)
       err_ch = Channel(String).new(1)
       ::spawn { out_ch.send(stdout_r.gets_to_end) rescue out_ch.send("") }
@@ -625,17 +629,17 @@ module Garnet::CodeEditor
       err_str = err_ch.receive
       stdout_r.close rescue nil
       stderr_r.close rescue nil
+      {status, out_str, err_str}
+    end
 
-      @proc_lock.synchronize do
-        @active_crystal_process = nil if @active_crystal_process.same?(proc)
+    private def write_buffer(input : IO, text : String) : Nil
+      ::spawn do
+        input.print(text)
+      rescue IO::Error
+        # The compiler may have been cancelled.
+      ensure
+        input.close rescue nil
       end
-
-      # Discard stale/canceled runs.
-      return nil if gen != @crystal_generation
-      return {} of String => Array(LSP::Diagnostic) if status.success?
-
-      combined = err_str.presence || out_str
-      CodeLinter.parse_crystal_json(combined, root)
     end
 
     private def push_completed(job : CompletedJob) : Nil
@@ -658,15 +662,7 @@ module Garnet::CodeEditor
         case job.kind
         in .ameba_file?
           if target = job.target_path
-            next_list = job.diagnostics[target]? || [] of LSP::Diagnostic
-            if (@ameba_diagnostics[target]? || [] of LSP::Diagnostic) != next_list
-              if next_list.empty?
-                @ameba_diagnostics.delete(target)
-              else
-                @ameba_diagnostics[target] = next_list
-              end
-              changed = true
-            end
+            changed = true if update_ameba_file(target, job.diagnostics[target]? || [] of LSP::Diagnostic)
           end
         in .ameba_workspace?
           if job.diagnostics != @ameba_diagnostics
@@ -682,6 +678,16 @@ module Garnet::CodeEditor
         end
       end
       rebuild_merged_diagnostics if changed
+    end
+
+    private def update_ameba_file(target : String, list : Array(LSP::Diagnostic)) : Bool
+      return false if (@ameba_diagnostics[target]? || [] of LSP::Diagnostic) == list
+      if list.empty?
+        @ameba_diagnostics.delete(target)
+      else
+        @ameba_diagnostics[target] = list
+      end
+      true
     end
 
     private def set_json_diagnostics(path : String, list : Array(LSP::Diagnostic)) : Nil

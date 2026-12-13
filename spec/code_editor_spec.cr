@@ -379,6 +379,13 @@ describe Garnet::CodeEditor do
     side.on_close = -> { pane.set_side_panel_open(false); nil }
     side.entity << Garnet::UI::Collapsed.new
     pane.right_sidebar = side.entity
+    toggles = [] of Bool
+    pane.on_side_panel_toggle = ->(opened : Bool) { toggles << opened; nil }
+    # Restore a layout while the control tree is still a detached builder.
+    pane.set_side_panel_open(true, notify: false)
+    pane.side_panel_open?.should be_true
+    pane.set_side_panel_open(false, notify: false)
+    toggles.should be_empty
 
     split = Garnet::UI::Widgets.split_pane(pane.entity, side.entity, 0.72_f32, collapsed_extent: 0_f32,
       layout: Garnet::Layout::Style.new(grow: 1_f32))
@@ -442,10 +449,21 @@ describe Garnet::CodeEditor do
     pane.side_panel_open?.should be_false
     frame = ui_root.layout(900_f32, 500_f32)
     frame.find(test_id: "toggle:diagnostics").size.should eq(1)
+    toggles.should eq([true, false])
   ensure
     router.try &.close
     ui_root.try &.close
     FileUtils.rm_rf(dir) if dir && Dir.exists?(dir)
+  end
+
+  it "keeps Windows diagnostic paths under the project, even when the server uses slashes" do
+    root = Path.windows("D:/a/_temp/Project Files").normalize
+    linter = Garnet::CodeEditor::CodeLinter
+    linter.relative_subpath(root / "spin.cr", root).should eq(Path.windows("spin.cr"))
+    linter.relative_subpath(Path.windows("D:/a/_temp/Project Files/src/hero.cr"), root).should eq(Path.windows("src", "hero.cr"))
+    linter.relative_subpath(Path.windows("D:/a/_temp/Project Files-old/spin.cr"), root).should be_nil
+    linter.relative_subpath(root / ".." / "outside.cr", root).should be_nil
+    linter.relative_subpath(Path.windows("C:/a/_temp/Project Files/spin.cr"), root).should be_nil
   end
 
   it "filters out-of-project diagnostics, parses Crystal compiler JSON, and renders structured hover cards" do

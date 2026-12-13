@@ -107,29 +107,15 @@ module Garnet::CodeEditor
           target.concat(list)
         end
       end
-      if linter.enabled?
-        linter.diagnostics.each do |path, list|
-          next if list.empty?
-          norm = File.expand_path(path)
-          next unless CodeLinter.in_project?(norm, root)
-          target = merged[norm] ||= [] of LSP::Diagnostic
-          list.each do |diag|
-            dup = target.any? do |existing|
-              existing.range.start.line == diag.range.start.line &&
-                existing.message == diag.message
-            end
-            target << diag unless dup
-          end
-        end
-      end
+      merge_linter_diagnostics(merged, root) if linter.enabled?
       errors = 0
       warnings = 0
       merged.each_value do |list|
-        list.sort_by! { |d| {d.severity.value, d.range.start.line, d.range.start.character} }
-        list.each do |d|
-          if d.severity.error?
+        list.sort_by! { |diag| {diag.severity.value, diag.range.start.line, diag.range.start.character} }
+        list.each do |diag|
+          if diag.severity.error?
             errors += 1
-          elsif d.severity.warning?
+          elsif diag.severity.warning?
             warnings += 1
           end
         end
@@ -137,6 +123,22 @@ module Garnet::CodeEditor
       @all_diagnostics_cache = merged
       @diagnostic_counts_cache = {errors, warnings}
       @all_diagnostics_cache
+    end
+
+    private def merge_linter_diagnostics(merged : Hash(String, Array(LSP::Diagnostic)), root : String?) : Nil
+      linter.diagnostics.each do |path, list|
+        next if list.empty?
+        norm = File.expand_path(path)
+        next unless CodeLinter.in_project?(norm, root)
+        target = merged[norm] ||= [] of LSP::Diagnostic
+        list.each do |diag|
+          dup = target.any? do |existing|
+            existing.range.start.line == diag.range.start.line &&
+              existing.message == diag.message
+          end
+          target << diag unless dup
+        end
+      end
     end
 
     # Workspace-wide `{errors, warnings}` counts from LSP and linter.
@@ -233,7 +235,7 @@ module Garnet::CodeEditor
     private def apply_diagnostics : Nil
       buf = active_buffer
       path = buf.try(&.path)
-      binding = path.try { |p| language_binding_for(p) }
+      binding = path.try { |file| language_binding_for(file) }
       @editor.remote_completion = binding.try(&.client.ready?) || false
       unless buf && path
         @editor.diagnostics = [] of EditorDiagnostic unless @editor.diagnostics.empty?
@@ -302,9 +304,9 @@ module Garnet::CodeEditor
       target_col = {column - 1, 0}.max
       if target_col > 0
         col = 0
-        tab.line_text(row).each_char do |ch|
+        tab.line_text(row).each_char do |char|
           break if col >= target_col
-          offset += ch.bytesize
+          offset += char.bytesize
           col += 1
         end
       end

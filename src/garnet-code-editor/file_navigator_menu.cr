@@ -99,7 +99,7 @@ module Garnet::CodeEditor
 
     def duplicate_file(path : String) : String?
       norm = File.expand_path(path)
-      return nil unless File.file?(norm)
+      return unless File.file?(norm)
       dest = unique_copy_path(norm)
       File.copy(norm, dest)
       rebuild
@@ -117,13 +117,14 @@ module Garnet::CodeEditor
     def delete_entry(path : String) : Bool
       norm = File.expand_path(path)
       return false if norm == @root_dir || !File.exists?(norm)
+      prefix = File.join(norm, "")
       if File.directory?(norm)
         FileUtils.rm_rf(norm)
-        @expanded.reject! { |dir| dir == norm || dir.starts_with?("#{norm}#{File::SEPARATOR}") }
+        @expanded.reject! { |dir| dir == norm || dir.starts_with?(prefix) }
       else
         File.delete(norm)
       end
-      if (active = @active_path) && (active == norm || active.starts_with?("#{norm}#{File::SEPARATOR}"))
+      if (active = @active_path) && (active == norm || active.starts_with?(prefix))
         @active_path = nil
       end
       @on_delete_path.try &.call(norm)
@@ -151,9 +152,9 @@ module Garnet::CodeEditor
     end
 
     protected def inline_create_row(parent_dir : String, depth : Int32) : Entity?
-      return nil unless @inline_action.new_file? || @inline_action.new_folder?
-      return nil unless @inline_target == parent_dir
-      field = @inline_field || return nil
+      return unless @inline_action.new_file? || @inline_action.new_folder?
+      return unless @inline_target == parent_dir
+      field = @inline_field || return
       icon_spec = @inline_action.new_folder? ? FileIcons.folder(false) : FileIcons.for_path("new.cr")
       build_inline_editor_row(depth, icon_spec, field,
         @inline_action.new_folder? ? "New folder name" : "New file name",
@@ -161,8 +162,8 @@ module Garnet::CodeEditor
     end
 
     protected def inline_rename_row?(row : TreeRow) : Entity?
-      return nil unless @inline_action.rename? && @inline_target == row.path
-      field = @inline_field || return nil
+      return unless @inline_action.rename? && @inline_target == row.path
+      field = @inline_field || return
       icon_spec = row.directory ? FileIcons.folder(@expanded.includes?(row.path)) : FileIcons.for_path(row.path)
       build_inline_editor_row(row.depth, icon_spec, field, "Rename #{row.name}", "file-nav-rename-input")
     end
@@ -325,7 +326,7 @@ module Garnet::CodeEditor
     end
 
     private def remap_paths_after_rename(old_path : String, new_path : String) : Nil
-      prefix = "#{old_path}#{File::SEPARATOR}"
+      prefix = File.join(old_path, "")
       remapped = Set(String).new
       @expanded.each do |dir|
         if dir == old_path

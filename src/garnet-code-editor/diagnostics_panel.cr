@@ -80,7 +80,7 @@ module Garnet::CodeEditor
     end
 
     def select_tab(id : String) : Bool
-      return false unless @tabs.any? { |t| t.id == id }
+      return false unless @tabs.any? { |tab| tab.id == id }
       return true if @active_tab_id == id
       @active_tab_id = id
       sync_tab_visibility
@@ -130,8 +130,6 @@ module Garnet::CodeEditor
                    theme.sidebar_border
                  elsif hovered
                    theme.sidebar_background
-                 else
-                   nil
                  end
           bottom = active ? U::Border.new(2_f32, theme.tab_accent) : nil
           node << U::BoxStyle.new(fill: fill, bottom: bottom)
@@ -221,7 +219,7 @@ module Garnet::CodeEditor
       total = errors + warnings
       @on_badge_change.try &.call(total > 0 ? total.to_s : nil)
 
-      active_path = @pane.active_path.try { |p| File.expand_path(p) }
+      active_path = @pane.active_path.try { |path| File.expand_path(path) }
       key = {
         @pane.diagnostics_revision,
         active_path,
@@ -425,8 +423,8 @@ module Garnet::CodeEditor
 
     private def display_path(path : String) : String
       if root = @workspace_root
-        prefix = "#{File.expand_path(root)}#{File::SEPARATOR}"
-        return path[prefix.size..] if path.starts_with?(prefix)
+        relative = CodeLinter.relative_subpath(Path[path], Path[File.expand_path(root)])
+        return relative.to_posix.to_s if relative
       end
       File.basename(path)
     end
