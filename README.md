@@ -135,7 +135,8 @@ panel.refresh # rebuilds only when the session's revision changed
   - `attach(pid)` and `launch(program, ...)`;
   - `resume`, `step_over`, `step_in`, `step_out` and `pause`;
   - `select_frame` and `variables(reference)`;
-  - `disconnect`;
+  - `disconnect` once per session. Keep polling until `ended?`. During
+    `Disconnecting`, late stack replies cannot trigger new requests.
   - pollable state: `state`, `stopped?`, `stop_count`, `stop_reason`,
     `frames`, `scopes`, `stopped_location`, `output` and `revision`.
 - `pane.detach_debugger` detaches and leaves the game running.

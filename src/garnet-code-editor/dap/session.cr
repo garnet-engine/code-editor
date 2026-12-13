@@ -47,6 +47,8 @@ module Garnet::CodeEditor::DAP
       Running
       # The debuggee is stopped (breakpoint, step, pause or exception).
       Stopped
+      # Disconnect sent. Waiting for the reply or for the transport to close.
+      Disconnecting
       # The debuggee exited, the session was terminated, or the adapter died.
       Ended
     end
@@ -207,6 +209,7 @@ module Garnet::CodeEditor::DAP
         @endpoint.request("pause", {threadId: id})
       else
         @endpoint.request("threads") do |res|
+          next if closing?
           read_threads(res)
           @threads.first?.try { |thread| @endpoint.request("pause", {threadId: thread.id}) }
         end
@@ -216,7 +219,10 @@ module Garnet::CodeEditor::DAP
     # Ends the session: detaches (or with *terminate_debuggee*, kills the
     # debuggee), then closes the adapter.
     def disconnect(terminate_debuggee : Bool = false) : Nil
-      return if ended?
+      return if closing?
+      @state = State::Disconnecting
+      clear_stack
+      bump
       @endpoint.request("disconnect", {terminateDebuggee: terminate_debuggee}, timeout: 3.seconds) do |_res|
         finish(nil)
       end
@@ -227,16 +233,20 @@ module Garnet::CodeEditor::DAP
     def poll : Array(Event)
       events = @endpoint.poll
       events.each { |event| handle_event(event) }
-      sync_breakpoints if @configured && @breakpoints.revision != @sent_revision
+      sync_breakpoints if !closing? && @configured && @breakpoints.revision != @sent_revision
       if !ended? && !@endpoint.alive?
-        @failure ||= @endpoint.connection.error || "Debug adapter exited"
-        @state = State::Ended
-        bump
+        reason = @endpoint.connection.error || "Debug adapter exited" unless @state.disconnecting?
+        finish(reason)
       end
       events
     end
 
+    private def closing? : Bool
+      @state.disconnecting? || ended?
+    end
+
     private def start(command : String, arguments : JSON::Any) : Nil
+      return if closing?
       if @initialized
         send_start(command, arguments)
       else
@@ -248,6 +258,7 @@ module Garnet::CodeEditor::DAP
       @state = State::Configuring
       bump
       @endpoint.request(command, arguments) do |res|
+        next if closing?
         if res.success?
           @state = State::Running if @state.configuring?
           @endpoint.request("threads") { |threads| read_threads(threads) }
@@ -259,6 +270,7 @@ module Garnet::CodeEditor::DAP
     end
 
     private def finish_initialize(res : Response) : Nil
+      return if closing?
       unless res.success?
         finish("initialize failed: #{res.message || "unknown error"}")
         return
@@ -274,14 +286,15 @@ module Garnet::CodeEditor::DAP
     private def finish(reason : String?) : Nil
       @failure ||= reason
       @state = State::Ended
-      @frames.clear
-      @scopes.clear
-      @variables.clear
+      clear_stack
       @endpoint.connection.close
       bump
     end
 
     private def handle_event(event : Event) : Nil
+      # A final exit code or console message may arrive during shutdown, but
+      # an older stop must never issue another request after disconnect.
+      return if closing? && event.event != "output" && event.event != "exited"
       case event.event
       when "initialized" then configure
       when "stopped"     then handle_stopped(event.body)
@@ -380,6 +393,7 @@ module Garnet::CodeEditor::DAP
       id = @thread_id
       unless id
         @endpoint.request("threads") do |res|
+          next if closing?
           read_threads(res)
           if first = @threads.first?
             @thread_id = first.id
@@ -413,7 +427,7 @@ module Garnet::CodeEditor::DAP
       return if reference <= 0 || !stopped? || !@variable_requests.add?(reference)
       stop = @stop_count
       @endpoint.request("variables", {variablesReference: reference}) do |res|
-        next unless stop == @stop_count
+        next unless stop == @stop_count && stopped?
         list = RPC.get(res.body, "variables").try(&.as_a?) || [] of JSON::Any
         @variables[reference] = list.compact_map { |item| Variable.from_json(item) }
         bump

@@ -88,11 +88,12 @@ module Garnet::CodeEditor
       session = @session
       return "Not debugging" unless session
       case session.state
-      in .initializing? then "Starting debugger…"
-      in .configuring?  then "Attaching…"
-      in .running?      then "Running"
-      in .stopped?      then "Paused#{session.stop_reason.try { |reason| " (#{reason})" }}"
-      in .ended?        then ended_text(session)
+      in .initializing?  then "Starting debugger…"
+      in .configuring?   then "Attaching…"
+      in .running?       then "Running"
+      in .stopped?       then "Paused#{session.stop_reason.try { |reason| " (#{reason})" }}"
+      in .disconnecting? then "Disconnecting…"
+      in .ended?         then ended_text(session)
       end
     end
 
