@@ -16,7 +16,16 @@ Everything is pull-based. Protocol traffic moves on background fibers, and
 the host calls `poll` (and `DebugPanel#refresh`) once per frame. Nothing
 blocks the UI, and no signals or callbacks reach UI state.
 
+## Editing open drafts
+
+To apply a reviewed edit, capture the open buffer and its `revision` before
+requesting the edit. On the UI thread call
+`pane.replace_contents(buffer, revision, text)`. A closed or changed draft
+returns `false`. Success keeps the tab selection and the replacement is
+undoable. The usual Save action writes the result.
+
 ## Installation
+
 
 Add the shard to `shard.yml`:
 

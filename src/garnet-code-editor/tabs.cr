@@ -348,6 +348,22 @@ module Garnet::CodeEditor
       @tabs.compact_map { |t| t.as?(CodeBuffer) }
     end
 
+    # Commit a replacement prepared by an external tool against an open
+    # draft. Ignore stale results, including a reopened tab for the same path.
+    # The edit is one undo step, independent of typing or the active tab.
+    def replace_contents(buffer : CodeBuffer, revision : UInt64, content : String) : Bool
+      return false unless buffer.revision == revision && @tabs.any? { |tab| tab.as?(CodeBuffer).same?(buffer) }
+      buffer.replace_contents(content)
+      return true if buffer.revision == revision
+      if active_buffer.same?(buffer)
+        @editor.dismiss_completion
+        @editor.clear_hover
+        sync_status
+      end
+      rebuild_tabs
+      true
+    end
+
     def active_tab : TabItem?
       @active_index.try { |i| @tabs[i]? }
     end
