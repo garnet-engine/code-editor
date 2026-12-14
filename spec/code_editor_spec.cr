@@ -10,6 +10,36 @@ private def test_font_family : Garnet::Text::FontFamily
 end
 
 describe Garnet::CodeEditor do
+  it "highlights a read-only snippet with the pane's code font, syntax theme and language aliases" do
+    font = test_font_family
+    pane = Garnet::CodeEditor::CodePane.new(font, test_font_family)
+    active = pane.open_buffer(Garnet::CodeEditor::CodeBuffer.new("untouched"))
+    source = "class Boat\n  NAME = \"海\" # name\nend"
+    label = pane.snippet(source, "cr")
+    label.fonts.regular.should be(font)
+    label.plain_text.should eq(source)
+    label.spans.find! { |s| s.text == "class" }.style.color.should eq(pane.editor.theme.color_for("keyword"))
+    label.spans.find! { |s| s.text == "Boat" }.style.color.should eq(pane.editor.theme.color_for("type"))
+    label.spans.find! { |s| s.text == "# name" }.style.color.should eq(pane.editor.theme.color_for("comment"))
+    label.drawing(260_f32).empty?.should be_false
+    pane.active_buffer.should be(active)
+    pane.buffers.should eq([active])
+    pane.dirty?.should be_false
+  end
+
+  it "displays untagged or unsupported code literally and handles unfinished input" do
+    pane = Garnet::CodeEditor::CodePane.new(test_font_family)
+    source = "a\r\n\t**b**"
+    {nil, "unknown"}.each do |language|
+      label = pane.snippet(source, language)
+      label.plain_text.should eq("a\n  **b**")
+      label.color.should eq(pane.editor.theme.foreground)
+    end
+    pane.snippet(%({"level": "海), "json").plain_text.should eq(%({"level": "海))
+    pane.snippet("", "crystal").plain_text.should be_empty
+    pane.tabs.should be_empty
+  end
+
   it "collapses the file navigator from its header and expands it from the pane" do
     dir = File.tempname("garnet-collapse")
     Dir.mkdir_p(dir)

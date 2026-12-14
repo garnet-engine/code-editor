@@ -137,6 +137,7 @@ module Garnet::CodeEditor
       @tab_bar << right_expand
 
       autocomplete = AutocompleteEngine.new(workspace_root)
+      @code_font = code_font
       @editor = CodeEditorView.new(code_font, @ui_font, theme: @theme, autocomplete: autocomplete)
       @image_preview = ImagePreviewView.new(@ui_font, theme: @theme)
       @image_preview.entity << @image_preview.entity[U::Style].with_display(false)
@@ -169,6 +170,29 @@ module Garnet::CodeEditor
       @entity << @image_preview.entity
       rebuild_tabs
       sync_status_controls
+    end
+
+    # Render a read-only code sample with this pane's language registry and
+    # colors, without opening a tab or touching the active document.
+    def snippet(source : String, language : String? = nil, *, size = 13_f32) : U::RichLabel
+      buffer = CodeBuffer.new(source, registry: @registry, language_id: language)
+      text = buffer.text
+      spans = [] of Garnet::Text::RichSpan
+      offset = 0
+      buffer.highlights_for_lines(0, buffer.line_count - 1).each do |token|
+        if offset < token.start_byte
+          spans << snippet_span(text, offset, token.start_byte, @theme.foreground)
+        end
+        spans << snippet_span(text, token.start_byte, token.end_byte, @theme.color_for(token.capture))
+        offset = token.end_byte
+      end
+      spans << snippet_span(text, offset, text.bytesize, @theme.foreground) if offset < text.bytesize
+      U::RichLabel.new(spans, @code_font, size, @theme.foreground)
+    end
+
+    private def snippet_span(text, first, last, color) : Garnet::Text::RichSpan
+      part = text.byte_slice(first, last - first)
+      Garnet::Text::RichSpan.new(part.gsub('\t', "  "), Garnet::Text::SpanStyle.new(color: color))
     end
 
     def workspace_root=(root : String?) : Nil

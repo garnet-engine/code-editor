@@ -24,6 +24,14 @@ requesting the edit. On the UI thread call
 returns `false`. Success keeps the tab selection and the replacement is
 undoable. The usual Save action writes the result.
 
+## Read-only code snippets
+
+Use `pane.snippet(source, "crystal")` with `Garnet::UI::Widgets.rich_text`
+to display a sample without opening a tab or moving the caret. The label
+uses the pane's code font, language registry and syntax colors. Language
+aliases such as `cr` work too. Missing or unknown languages display as plain
+monospace text.
+
 ## Installation
 
 
