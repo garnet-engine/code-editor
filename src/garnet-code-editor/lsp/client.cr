@@ -37,6 +37,9 @@ module Garnet::CodeEditor::LSP
 
     getter rpc : RPC::Endpoint
     getter state : State = State::Starting
+    # Explicit section values for workspace/configuration. Unknown sections
+    # receive null, even when another server has the same workspace root.
+    getter configuration = {} of String => JSON::Any
     getter root_uri : String
     getter server_capabilities : JSON::Any = JSON::Any.new(nil)
     getter position_encoding : PositionEncoding = PositionEncoding::Utf16
@@ -47,7 +50,8 @@ module Garnet::CodeEditor::LSP
 
     @diagnostics = {} of String => Array(Diagnostic)
     @versions = {} of String => Int32
-    @queued = [] of Tuple(String, JSON::Any)
+    @queued = [] of Proc(Nil)
+    @document_ends = {} of String => Position
 
     # Starts *command* and connects a client rooted at *root_path*. *env*
     # entries extend the inherited environment, so a host passes the
@@ -137,17 +141,38 @@ module Garnet::CodeEditor::LSP
     # Opens a document with its full *text*.
     def did_open(uri : String, language_id : String, text : String) : Nil
       @versions[uri] = 1
-      send_notification("textDocument/didOpen", {textDocument: {uri: uri, languageId: language_id, version: 1, text: text}})
+      when_ready do
+        @document_ends[uri] = end_position(text) if incremental_sync?
+        @rpc.notify("textDocument/didOpen", {textDocument: {uri: uri, languageId: language_id, version: 1, text: text}})
+      end
     end
 
-    # Replaces an open document's contents (full synchronization).
+    # An incremental server needs an explicit range even for whole-buffer
+    # replacement. Use the *previous* revision's end in the negotiated units.
     def did_change(uri : String, text : String) : Nil
       version = (@versions[uri]? || 0) + 1
       @versions[uri] = version
-      send_notification("textDocument/didChange", {
-        textDocument:   {uri: uri, version: version},
-        contentChanges: [{text: text}],
-      })
+      when_ready do
+        document = {uri: uri, version: version}
+        if finish = @document_ends[uri]?
+          range = {start: Position.new(0, 0), end: finish}
+          @document_ends[uri] = end_position(text)
+          @rpc.notify("textDocument/didChange", {textDocument: document, contentChanges: [{range: range, text: text}]})
+        else
+          @rpc.notify("textDocument/didChange", {textDocument: document, contentChanges: [{text: text}]})
+        end
+      end
+    end
+
+    private def incremental_sync?
+      sync = RPC.get(@server_capabilities, "textDocumentSync")
+      (sync.try(&.as_i?) || sync.try(&.as_h?).try(&.["change"]?).try(&.as_i?)) == 2
+    end
+
+    private def end_position(text)
+      line = text.rpartition('\n')[2]
+      column = @position_encoding.utf8? ? line.bytesize : Positions.utf16_length(line)
+      Position.new(text.count('\n'), column)
     end
 
     # Notifies that *uri* was saved, including *text* when the server asked
@@ -163,7 +188,10 @@ module Garnet::CodeEditor::LSP
     # Closes a document.
     def did_close(uri : String) : Nil
       @versions.delete(uri)
-      send_notification("textDocument/didClose", {textDocument: {uri: uri}})
+      when_ready do
+        @document_ends.delete(uri)
+        @rpc.notify("textDocument/didClose", {textDocument: {uri: uri}})
+      end
     end
 
     # Requests hover information; the block receives the result, or `nil`
@@ -210,11 +238,14 @@ module Garnet::CodeEditor::LSP
     end
 
     private def send_notification(method : String, params) : Nil
-      return if @state.exited? || @state.shutting_down?
+      when_ready { @rpc.notify(method, params) }
+    end
+
+    private def when_ready(&send : -> Nil) : Nil
       if @state.ready?
-        @rpc.notify(method, params)
-      else
-        @queued << {method, JSON.parse(params.to_json)}
+        send.call
+      elsif @state.starting?
+        @queued << send
       end
     end
 
@@ -251,7 +282,7 @@ module Garnet::CodeEditor::LSP
       @position_encoding = encoding == "utf-8" ? PositionEncoding::Utf8 : PositionEncoding::Utf16
       @state = State::Ready
       @rpc.notify("initialized", {} of String => String)
-      @queued.each { |(method, params)| @rpc.notify(method, params) }
+      @queued.each(&.call)
       @queued.clear
     end
 
@@ -281,7 +312,10 @@ module Garnet::CodeEditor::LSP
     private def register_handlers : Nil
       @rpc.handle("workspace/configuration") do |params|
         items = RPC.get(params, "items").try(&.as_a?) || [] of JSON::Any
-        JSON::Any.new(items.map { JSON::Any.new(nil) })
+        JSON::Any.new(items.map do |item|
+          section = RPC.get(item, "section").try(&.as_s?)
+          (section && @configuration[section]?) || JSON::Any.new(nil)
+        end)
       end
       null = ->(_params : JSON::Any) { JSON::Any.new(nil) }
       {"client/registerCapability", "client/unregisterCapability",

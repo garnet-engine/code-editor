@@ -962,7 +962,7 @@ module Garnet::CodeEditor
       return @theme.color_for("string") if base == "build" || base.starts_with?("build-")
       case File.extname(base)
       when ".cr", ".ecr" then @theme.color_for("function")
-      when ".glsl", ".vert", ".frag", ".comp", ".geom", ".tesc", ".tese"
+      when ".slang", ".glsl", ".vert", ".frag", ".comp", ".geom", ".tesc", ".tese"
         @theme.color_for("property")
       when ".json", ".gltf" then @theme.color_for("type")
       when ".yml", ".yaml", ".toml", ".lock"

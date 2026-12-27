@@ -22,7 +22,7 @@ module Garnet::CodeEditor
     }
 
     TEXT_EXTENSIONS = Set{
-      ".cr", ".ecr", ".glsl", ".vert", ".frag", ".comp", ".geom", ".tesc", ".tese",
+      ".cr", ".ecr", ".slang", ".glsl", ".vert", ".frag", ".comp", ".geom", ".tesc", ".tese",
       ".metal", ".hlsl", ".wgsl", ".md", ".markdown", ".json", ".gltf",
       ".material", ".scene", ".prefab", ".anim",
       ".yml", ".yaml", ".toml", ".xml", ".svg", ".plist",

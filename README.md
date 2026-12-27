@@ -98,7 +98,8 @@ pane.poll
 `CodePane#poll` does the following:
 
 - polls the client;
-- sends `didOpen`, `didChange` (full sync, after a 150 ms pause in typing),
+- sends `didOpen`, `didChange` (whole document with an explicit replacement
+  range for incremental servers, flushed before language requests),
   `didSave` and `didClose` for the pane's buffers;
 - draws the active buffer's diagnostics: squiggly underlines, gutter
   markers, the cursor line's message in the status bar, and messages in the
@@ -193,3 +194,21 @@ with `crystal tool format`.
 ## License
 
 MIT
+
+### Slang shader editing
+
+Open a `.slang` file or pass `language_id: "slang"` to a buffer or snippet.
+The editor uses the bundled GLSL grammar with additional Slang highlight
+rules. Local completions include declarations, vector and matrix types,
+intrinsics and shader semantics. These work without a language server.
+
+For semantic navigation, attach a `slangd` client with
+`pane.attach_language_client(client, [".slang"], "slang")`. Set
+`client.configuration["slang.additionalSearchPaths"]` to a JSON array of
+include directories before polling. Only explicitly configured sections
+are returned to this client.
+
+Embedded panes can call `poll_language_tools` each frame, supply
+`build_diagnostics` for the current revision, and set `on_definition` to
+route jumps without opening another document in the pane. The callback
+receives a location and the server's negotiated position encoding.

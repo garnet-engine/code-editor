@@ -29,7 +29,7 @@ module Garnet::CodeEditor
       @saved_text = @text
       @line_starts = compute_line_starts(@text)
       @language = if lid = language_id
-                    registry[lid]?
+                    registry[lid]? || (Slang.language if lid == "slang")
                   elsif p = @path
                     resolve_language(p, registry)
                   else
@@ -42,6 +42,7 @@ module Garnet::CodeEditor
       if lang = registry.for_path(path)
         return lang
       end
+      return Slang.language if File.extname(path).downcase == ".slang"
       return registry["json"]? if JSON_ASSET_EXTENSIONS.includes?(File.extname(path).downcase)
       nil
     end
@@ -395,8 +396,8 @@ module Garnet::CodeEditor
 
     def toggle_comment : Nil
       prefix = case @language.try(&.id)
-               when "glsl", "json" then "//"
-               else                     "#"
+               when "glsl", "slang", "json" then "//"
+               else                              "#"
                end
       r = selection
       start_line = point_for_byte(r.begin).row

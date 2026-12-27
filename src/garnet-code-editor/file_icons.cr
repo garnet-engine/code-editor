@@ -376,7 +376,7 @@ module Garnet::CodeEditor
         IconSpec.new(SPINE, COLOR_SPINE)
       when ".wav", ".ogg", ".flac", ".mp3", ".opus", ".aiff", ".aif", ".caf", ".aac", ".m4a"
         IconSpec.new(SOUND, COLOR_SOUND)
-      when ".material", ".mat", ".glsl", ".vert", ".frag", ".wgsl", ".shader"
+      when ".material", ".mat", ".slang", ".glsl", ".vert", ".frag", ".wgsl", ".shader"
         IconSpec.new(MATERIAL, COLOR_MATERIAL)
       when ".md", ".markdown", ".txt", ".rst", ".toml", ".ini", ".cfg", ".lock"
         IconSpec.new(DOCS, COLOR_DOCS)
