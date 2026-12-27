@@ -154,7 +154,7 @@ module Garnet::CodeEditor
         end
       end
 
-      ensure_workspace_index
+      ensure_workspace_index if lang_id.nil? || lang_id == "crystal"
       candidates = gather_candidates(buffer, trigger)
       scored = score_and_filter(candidates, prefix, limit)
       {prefix_start, scored}
@@ -234,6 +234,10 @@ module Garnet::CodeEditor
       end
 
       lang_id = buffer.language.try(&.id)
+      if lang_id == "slang"
+        Slang.candidates(buffer.text, &add)
+        return items
+      end
       if lang_id == "glsl"
         extract_glsl_symbols(buffer.text, &add)
         GLSL_BUILTINS.each { |fn| add.call(CompletionItem.new(fn, fn.starts_with?("gl_") ? "var" : "fn", "GLSL")) }

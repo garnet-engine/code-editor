@@ -28,6 +28,19 @@ module Garnet::CodeEditor
     # How long typing pauses before a `didChange` goes out.
     CHANGE_DELAY = 150.milliseconds
 
+    # Embedded editors can route definitions without replacing their draft.
+    property on_definition : Proc(LSP::Location, LSP::PositionEncoding, Nil)?
+    @build_diagnostics : Tuple(CodeBuffer, UInt64, Array(EditorDiagnostic))?
+
+    # Keep host compiler errors alongside live language server diagnostics
+    # only as long as the source they refer to is current.
+    def build_diagnostics=(items : Array(EditorDiagnostic))
+      buffer = active_buffer || return
+      @build_diagnostics = {buffer, buffer.revision, items}
+      @diagnostics_key = nil
+      apply_diagnostics
+    end
+
     getter language_bindings = [] of LanguageBinding
     getter debug_session : DAP::Session? = nil
     getter linter : CodeLinter { CodeLinter.new(@editor.autocomplete.workspace_root) }
@@ -58,8 +71,7 @@ module Garnet::CodeEditor
         true
       end
       @diagnostics_key = nil
-      @editor.diagnostics = [] of EditorDiagnostic
-      @editor.remote_completion = false
+      apply_diagnostics
     end
 
     # The binding serving *path*, if any.
@@ -184,16 +196,28 @@ module Garnet::CodeEditor
 
     # Runs language, linter, and debugger work. Call once per frame.
     def poll(now : Time::Instant = Time.instant) : Nil
-      @language_bindings.each do |binding|
-        binding.client.poll
-        sync_documents(binding, now)
-      end
+      poll_languages(now)
       linter.poll(buffers, active_buffer, @pending_saves, now)
       @pending_saves.clear
       apply_diagnostics
       service_editor_requests
       poll_debugger
       sync_status_controls
+    end
+
+    # Single-document hosts have their own save, build and debug lifecycle.
+    def poll_language_tools(now : Time::Instant = Time.instant) : Nil
+      poll_languages(now)
+      @pending_saves.clear
+      apply_diagnostics
+      service_editor_requests
+    end
+
+    private def poll_languages(now) : Nil
+      @language_bindings.each do |binding|
+        binding.client.poll
+        sync_documents(binding, now)
+      end
     end
 
     # Queues `didSave` for *buffer* on the next `#poll`.
@@ -247,34 +271,63 @@ module Garnet::CodeEditor
       return if key == @diagnostics_key
       @diagnostics_key = key
       encoding = binding.try(&.client.position_encoding) || LSP::PositionEncoding::Utf16
-      @editor.diagnostics = diagnostics_for(path).map do |diag|
+      items = diagnostics_for(path).map do |diag|
         start = LSP::Positions.to_byte(buf, diag.range.start, encoding)
         finish = LSP::Positions.to_byte(buf, diag.range.finish, encoding)
         EditorDiagnostic.new(start, {finish, start}.max, buf.point_for_byte(start).row,
           diag.severity, diag.message, diag.source)
       end
+      if (build = @build_diagnostics) && build[0].same?(buf) && build[1] == buf.revision
+        items.concat(build[2])
+      end
+      @editor.diagnostics = items
     end
 
     private def service_editor_requests : Nil
       definition = @editor.take_definition_request
       hover = @editor.take_hover_request
       completion = @editor.take_completion_request
-      buf = active_buffer
-      path = buf.try(&.path)
-      return unless buf && path
-      client = language_client_for(path)
-      return unless client && client.ready?
+      return unless definition || hover || completion
+      buf = active_buffer || return
+      path = buf.path || return
+      binding = language_binding_for(path) || return
+      client = binding.client
+      return unless client.ready?
       uri = LSP.uri_for(path)
+      # A request may arrive within CHANGE_DELAY. Positions must describe
+      # the very same revision the server sees.
+      revision = buf.revision
+      if binding.synced[uri]?.try(&.[0]) != revision
+        client.did_change(uri, buf.text)
+        binding.synced[uri] = {revision, Time.instant}
+      end
+      dispatch_requests(client, uri, buf, revision, definition, hover, completion)
+    end
+
+    private def dispatch_requests(client, uri, buf, revision, definition, hover, completion)
       encoding = client.position_encoding
       if offset = definition
-        client.definition(uri, LSP::Positions.to_lsp(buf, offset, encoding)) { |locations| jump_to(locations.first?) }
+        client.definition(uri, LSP::Positions.to_lsp(buf, offset, encoding)) do |locations|
+          next unless active_buffer.same?(buf) && buf.revision == revision
+          if location = locations.first?
+            if handler = @on_definition
+              handler.call(location, encoding)
+            else
+              jump_to(location)
+            end
+          end
+        end
       end
       if offset = hover
-        client.hover(uri, LSP::Positions.to_lsp(buf, offset, encoding)) { |info| @editor.show_hover(offset, info.try(&.text)) }
+        client.hover(uri, LSP::Positions.to_lsp(buf, offset, encoding)) do |info|
+          @editor.show_hover(offset, info.try(&.text)) if active_buffer.same?(buf) && buf.revision == revision
+        end
       end
       if request = completion
         position = LSP::Positions.to_lsp(request.buffer, request.cursor, encoding)
-        client.completion(uri, position) { |entries| @editor.merge_completion(request, entries.map(&.to_item)) }
+        client.completion(uri, position) do |entries|
+          @editor.merge_completion(request, entries.map(&.to_item)) if buf.revision == revision
+        end
       end
     end
 

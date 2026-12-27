@@ -47,6 +47,8 @@ module FakePeers
     getter documents = {} of String => String
     getter config_reply : JSON::Any? = nil
     getter initialize_params : JSON::Any? = nil
+    property sync_kind = 1
+    getter changes = [] of JSON::Any
     property definition_uri : String = "file:///tmp/definition.cr"
     property position_encoding : String? = nil
     getter connection : RPC::Connection
@@ -75,7 +77,7 @@ module FakePeers
         @initialize_params = params
         caps = JSON.parse(<<-JSON).as_h
           {
-            "textDocumentSync": {"openClose": true, "change": 1, "save": {"includeText": true}},
+            "textDocumentSync": {"openClose": true, "change": #{@sync_kind}, "save": {"includeText": true}},
             "hoverProvider": true,
             "definitionProvider": true,
             "completionProvider": {"triggerCharacters": ["."]}
@@ -92,6 +94,7 @@ module FakePeers
         update(doc["uri"].as_s, doc["text"].as_s, write)
         nil
       when "textDocument/didChange"
+        @changes << params["contentChanges"][0]
         update(params["textDocument"]["uri"].as_s, params["contentChanges"][0]["text"].as_s, write)
         nil
       when "textDocument/didSave"

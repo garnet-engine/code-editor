@@ -280,3 +280,23 @@ describe Garnet::CodeEditor::LSP do
     FileUtils.rm_rf(root) if root
   end
 end
+
+describe "Language server document sync" do
+  it "uses the previous end position after negotiating encoding, even for queued edits" do
+    {"utf-16" => 3, "utf-8" => 5}.each do |encoding, units|
+      server = FakePeers::LanguageServer.new
+      server.sync_kind = 2
+      server.position_encoding = encoding
+      client = LSP::Client.new(server.connection, root_path: Dir.tempdir)
+      uri = LSP.uri_for(File.join(Dir.tempdir, "draft.slang"))
+      client.did_open(uri, "slang", "first\n🚤x")
+      client.did_change(uri, "new\n\n")
+      client.did_change(uri, "done")
+      FakePeers.wait_until(pump: pump(client)) { server.changes.size == 2 }
+      server.changes[0]["range"]["start"].should eq(JSON.parse(%({"line":0,"character":0})))
+      server.changes[0]["range"]["end"].should eq(JSON.parse(%({"line":1,"character":#{units}})))
+      server.changes[1]["range"]["end"].should eq(JSON.parse(%({"line":2,"character":0})))
+      client.rpc.connection.close
+    end
+  end
+end
